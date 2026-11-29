@@ -1,0 +1,97 @@
+{% extends "manage/base.html" %}
+{% block title %}Chi tiết đợt nhập TKB · {{ batch.source_filename }}{% endblock %}
+{% block heading %}Chi tiết đợt nhập Thời khóa biểu{% endblock %}
+{% block subtitle %}{{ batch.source_filename }} · Sheet: {{ batch.sheet_name }} · Cơ sở: {{ batch.campus.name|default:batch.campus_name }}{% endblock %}
+
+{% block content %}
+<div class="toolbar" style="margin-bottom: 16px;">
+    <form class="search filter-bar" method="get">
+        <input class="form-control" type="search" name="q" value="{{ q }}" placeholder="Tìm môn học, mã lớp, giảng viên, phòng...">
+        <select class="form-select" name="day">
+            <option value="">Tất cả các thứ</option>
+            {% for d_val, d_label in days.items %}
+            <option value="{{ d_val }}" {% if day_filter == d_val|stringformat:"s" %}selected{% endif %}>{{ d_label }}</option>
+            {% endfor %}
+        </select>
+        <button class="btn btn-ghost" type="submit">Lọc</button>
+        {% if q or day_filter %}
+        <a class="btn btn-line" href="{% url 'portal_schedule_detail' batch.pk %}">Xóa lọc</a>
+        {% endif %}
+    </form>
+    <div style="display: flex; gap: 8px;">
+        <a class="btn btn-line" href="{% url 'portal_schedule_list' %}">← Danh sách đợt nhập</a>
+        {% if can_delete %}
+        <a class="btn btn-danger" href="{% url 'portal_schedule_delete' batch.pk %}">Xóa đợt này</a>
+        {% endif %}
+    </div>
+</div>
+
+<div class="table-card table-wrap">
+    {% if page_obj.object_list %}
+    <table>
+        <thead>
+            <tr>
+                <th>Lớp</th>
+                <th>Môn học</th>
+                <th>Giảng viên</th>
+                <th>Thời gian học</th>
+                <th>Phòng học</th>
+                <th>Trạng thái WebGIS</th>
+                <th>Thời gian áp dụng</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for e in page_obj.object_list %}
+            <tr>
+                <td><strong>{{ e.class_code|default:"—" }}</strong></td>
+                <td>
+                    <div style="font-weight: 600; color: #0b3d2e;">{{ e.course_name }}</div>
+                    {% if e.course_code %}<small style="color: #5c7468;">Mã: {{ e.course_code }}</small>{% endif %}
+                </td>
+                <td>{{ e.lecturer|default:"Chưa rõ" }}</td>
+                <td>
+                    <span style="font-weight: 600;">{{ e.day_label }}</span>, {{ e.periods_label }}
+                </td>
+                <td>
+                    {% if e.is_online and not e.room_keys %}
+                        <span style="display:inline-block;padding:2px 8px;border-radius:6px;background:#e0f2fe;color:#0369a1;font-weight:600;font-size:12px;">🌐 Online</span>
+                    {% else %}
+                        <strong>{{ e.room_code|default:"Chưa có" }}</strong>
+                    {% endif %}
+                </td>
+                <td>
+                    {% if e.loc_info.status == "mapped" %}
+                        <span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:#dcfce7;color:#15803d;font-weight:600;font-size:12px;">
+                            📍 Đã định vị ({{ e.loc_info.rooms|length }} phòng)
+                        </span>
+                        {% for r in e.loc_info.rooms %}
+                            <div style="font-size:11px;color:#166534;margin-top:2px;">
+                                {% if r.campus_name and r.campus_pk != batch.campus_id %}
+                                    <span style="background:#fef08a;color:#854d0e;padding:1px 5px;border-radius:4px;font-weight:600;">🏫 {{ r.campus_name }}</span> · 
+                                {% endif %}
+                                {{ r.building_name }} · {{ r.floor_name }}
+                            </div>
+                        {% endfor %}
+                    {% elif e.loc_info.status == "online" %}
+                        <span style="display:inline-block;padding:2px 8px;border-radius:6px;background:#e0f2fe;color:#0369a1;font-size:12px;">🌐 Học trực tuyến</span>
+                    {% elif e.loc_info.status == "no_room" %}
+                        <span style="display:inline-block;padding:2px 8px;border-radius:6px;background:#f3f4f6;color:#6b7280;font-size:12px;">⚪ Chưa ghi phòng</span>
+                    {% else %}
+                        <span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:#fef3c7;color:#92400e;font-weight:600;font-size:12px;" title="{{ e.loc_info.warning }}">
+                            ⚠️ Chưa vẽ trên map
+                        </span>
+                    {% endif %}
+                </td>
+                <td><small style="color:#5c7468;">{{ e.start_date|date:"d/m/Y" }} – {{ e.end_date|date:"d/m/Y" }}</small></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% include "manage/_pager.html" %}
+    {% else %}
+    <div class="empty-state" style="padding:40px;text-align:center;color:#5c7468;">
+        Không tìm thấy dòng lịch học nào phù hợp với bộ lọc.
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

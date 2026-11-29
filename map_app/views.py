@@ -6,17 +6,25 @@ import unicodedata
 from django.contrib import messages
 from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.decorators import login_required
+from django.contrib.gis.db.models import PointField
+from django.contrib.gis.db.models.functions import ClosestPoint, Distance, Transform
 from django.core.exceptions import ValidationError
 from django.core.serializers import serialize
-from django.db.models import Prefetch, Q
+from django.db.models import Prefetch, Q, Value
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET
 
 from .forms import PersonalPasswordChangeForm
-from .models import Building, Campus, FeedbackMessage, FeedbackReaction, FeedbackThread, Floor, GreenArea, HomepageBlock, HomepageFeatureGroup, ParkingArea, Room, Tree
+from .models import (
+    Building, Campus, ClassSchedule, FeedbackMessage, FeedbackReaction, FeedbackThread,
+    Floor, GreenArea, HomepageBlock, HomepageFeatureGroup, ParkingArea, Room,
+    ScheduleImport, Tree,
+)
+from . import schedule as _sched
 from .permissions import can_access_portal, user_has_perm
 
 
@@ -221,6 +229,7 @@ def account_view(request):
     )
 
 
+@ensure_csrf_cookie
 def map_view(request):
     # Tính số thứ tự cơ sở theo thứ tự tên (thay vì dùng PK tự tăng)
     campus_qs = list(Campus.objects.order_by("name"))
@@ -406,13 +415,14 @@ def match_entity(query_text, query_words, name_norm, desc_norm=""):
 
 def map_search(request):
     """
-    Smart Search API — Tìm kiếm kết hợp thông minh & So khớp bộ lọc đa năng:
+    Smart Search API — Tìm kiếm kết hợp thông minh & So khớp bộ lọc không gian:
     - Bất kể thứ tự từ khóa: 'A103 Lê Văn Sỹ' == 'Lê Văn Sỹ A103'.
-    - Tự động nhận diện Cơ sở, Tòa nhà, Tầng, Loại phòng từ Database.
-    - Tìm kiếm tiền tố/tên phòng: 'A20' hiển thị A201, A202...
-    - Tìm kiếm tên cây (cây bàng, bàng, bàng 2...) hiển thị chính xác.
-    - Tìm kiếm bãi xe linh hoạt (xe hơi, xe học sinh, học sinh, bãi xe...).
-    - Tìm kiếm mảng xanh (bãi cỏ, vườn hoa, hoa lan...).
+    - Lọc chặt chẽ theo Cơ sở (active_campus = matched_campus or selected_campus).
+    - Cụm tán cây bóng mát liên hoàn (Shade Canopy Clusters) qua PostGIS ST_ClusterDBSCAN.
+    - Phân tích mật độ phủ xanh khoa học (Cao / Trung bình / Thấp) theo cơ sở chọn.
+    - Tìm phòng trống theo buổi / thứ / tầng.
+    - Dự báo vi khí hậu & phòng học thoáng mát, đủ ánh sáng tự nhiên.
+    - Cảnh báo cây cần chăm sóc / vị trí nắng nóng hấp thụ nhiệt.
     - Sắp xếp kết quả liên quan nhất lên đầu tiên.
     """
     q = request.GET.get("q", "").strip()
@@ -445,8 +455,11 @@ def map_search(request):
             matched_campus = c
             break
 
+    # Cơ sở hoạt động: ưu tiên cơ sở gõ trong từ khóa, nếu không có thì lấy cơ sở đang chọn trên dropdown
+    active_campus = matched_campus or selected_campus
+
     # ── 2. NHẬN DIỆN TÒA NHÀ (BUILDING) TỪ DATABASE ──
-    bld_qs = Building.objects.filter(campus=matched_campus) if matched_campus else Building.objects.all()
+    bld_qs = Building.objects.filter(campus=active_campus) if active_campus else Building.objects.all()
     all_buildings = list(bld_qs.select_related("campus"))
     matched_building = None
     for b in sorted(all_buildings, key=lambda x: len(x.name), reverse=True):
@@ -476,16 +489,221 @@ def map_search(request):
             matched_green_kw = kw_norm
             break
 
-    # ── 4. TRÍCH XUẤT TỪ KHÓA TÌM KIẾM ──
+    # ── 4. TRÍCH XUẤT TỪ KHÓA TÌM KIẾM & PHÂN TÍCH Ý ĐỊNH NGƯỜI DÙNG ──
+    # Nhận diện khung giờ: "10 giờ", "10 gio", "10h", "10h30", "10:00", "vao 10 gio", "luc 10h"
+    target_hour = None
+    target_hour_label = None
+    m_h = re.search(r'(?:(?:vao|luc|tam)\s+)?(\d{1,2})(?:[h:](\d{2})|\s*(?:gio|h|g))\b', q_norm)
+    if m_h:
+        h_val = int(m_h.group(1))
+        min_val = int(m_h.group(2) or 0)
+        if 0 <= h_val <= 23 and 0 <= min_val <= 59:
+            target_hour = h_val + min_val / 60.0
+            target_hour_label = f"{h_val:02d}:{min_val:02d}"
+
+    # Nhận diện buổi trong ngày (sáng / chiều / tối)
+    detected_session = None
+    if re.search(r'\b(?:buoi\s+)?sang\b', q_norm):
+        detected_session = "sang"
+    elif re.search(r'\b(?:buoi\s+)?chieu\b', q_norm):
+        detected_session = "chieu"
+    elif re.search(r'\b(?:buoi\s+)?toi\b', q_norm):
+        detected_session = "toi"
+
+    # Nhận diện thứ / ngày
+    detected_day = None
+    m_day = re.search(r'\b(?:thu\s*([2-7])|t([2-7]))\b', q_norm)
+    if m_day:
+        detected_day = int(m_day.group(1) or m_day.group(2))
+    elif 'thu hai' in q_norm:
+        detected_day = 2
+    elif 'thu ba' in q_norm:
+        detected_day = 3
+    elif 'thu tu' in q_norm or 'thu bon' in q_norm:
+        detected_day = 4
+    elif 'thu nam' in q_norm:
+        detected_day = 5
+    elif 'thu sau' in q_norm:
+        detected_day = 6
+    elif 'thu bay' in q_norm:
+        detected_day = 7
+    elif 'chu nhat' in q_norm or re.search(r'\bcn\b', q_norm):
+        detected_day = 8
+    elif 'ngay mai' in q_norm or re.search(r'\bmai\b', q_norm):
+        today_w = timezone.localtime(timezone.now()).weekday() + 2
+        detected_day = (today_w % 7) + 2 if today_w == 8 else today_w + 1
+    elif 'hom nay' in q_norm:
+        detected_day = timezone.localtime(timezone.now()).weekday() + 2
+
+    # Nhận diện loại hình tìm kiếm chuyên sâu
+    is_free_room_query = any(k in q_norm for k in [
+        'phong trong', 'phong ranh', 'phong tu hoc', 'trong tiet', 'khong co lich',
+        'danh sach phong trong', 'phong hoc trong', 'phong con trong', 'day bu', 'tim phong',
+        'phong trong thoang mat', 'phong thoang mat trong', 'phong mat trong'
+    ]) or (
+        any(w in q_norm for w in ['phong', 'lop', 'giang duong']) and
+        any(w in q_norm for w in ['trong', 'ranh', 'day bu', 'tu hoc', 'chua co lich'])
+    )
+
+    is_shade_query = any(k in q_norm for k in [
+        'bong mat', 'ram mat', 'vung ram', 'bong cay', 'duoi tan cay', 'che bong', 'bong ram',
+        'khu vuc co bong mat', 'vung co bong mat', 'khu vuc bong mat', 'co bong mat'
+    ])
+    detected_radius = 7.0
+    m_rad = re.search(r'ban\s*kinh\s*(\d+(?:\.\d+)?)\s*m?', q_norm)
+    if m_rad:
+        detected_radius = float(m_rad.group(1))
+
+    is_ideal_study_query = any(k in q_norm for k in [
+        'phong thoang mat du sang', 'thoang mat du sang', 'hoc tap ly tuong', 'phong hoc ly tuong',
+        'phong mat du sang', 'tien nghi tot', 'phong ly tuong'
+    ])
+
+    is_hot_room_query = any(k in q_norm for k in [
+        'nhiet do cao', 'co nhiet do cao', 'nhiet do rat cao', 'nhiet do tren',
+        'oi buc', 'phong oi', 'phong nong', 'phong bi nong', 'phong bi ham', 'ham nong',
+        'khi hau nong', 'nong nuc', 'khi hau oi buc', 'phong bi nang', 'phong hap thu nhiet'
+    ]) or (
+        any(w in q_norm for w in ['phong', 'lop', 'giang duong']) and
+        any(w in q_norm for w in ['nhiet do cao', 'nong', 'oi buc', 'ham']) and
+        not any(w in q_norm for w in ['mat', 'thoang'])
+    )
+
+    is_cool_query = not is_hot_room_query and (is_ideal_study_query or any(k in q_norm for k in [
+        'thoang mat', 'phong mat', 'mat me', 'phong thoang',
+        'khi hau mat', 'khi hau', 'nhiet do mat', 'de chiu', 'khi hau de chiu',
+        'khi hau tot', 'vi khi hau tot', 'khi hau on dinh', 'thoi tiet tot',
+        'khong khi mat', 'gio thoang', 'vi khi hau'
+    ]) or (('mat' in q_norm.split() or 'mat' in q_norm) and any(w in q_norm for w in ['phong', 'lop', 'khi hau', 'khong gian', 'vi tri', 'cho'])))
+
+    is_bright_query = is_ideal_study_query or any(k in q_norm for k in ['du anh sang', 'anh sang tu nhien', 'du sang', 'sang sua', 'anh sang tot'])
+    is_thirsty_query = any(k in q_norm for k in ['can tuoi', 'kho han', 'stress nhiet', 'tuoi nuoc', 'thieu nuoc', 'kho nong'])
+    
+    is_high_green_query = any(k in q_norm for k in [
+        'mat do phu xanh cao', 'phu xanh cao', 'nhieu cay xanh', 'nhieu cay', 'cay bao phu',
+        'do phu xanh cao', 'khu vuc phu xanh cao', 'phu xanh day', 'do che phu cao'
+    ])
+    is_low_green_query = any(k in q_norm for k in [
+        'mat do phu xanh thap', 'phu xanh thap', 'it cay xanh', 'it cay', 'thieu cay',
+        'do phu xanh thap', 'khu vuc phu xanh thap', 'khong co cay', 'tro troi',
+        'can trong cay', 'can trong them cay', 'do che phu thap'
+    ])
+    is_general_green_density_query = not is_high_green_query and not is_low_green_query and any(k in q_norm for k in [
+        'mat do phu xanh', 'do phu xanh', 'ti le phu xanh', 'dien tich xanh', 'khong gian xanh', 'do che phu'
+    ])
+
+    is_tree_care_query = any(k in q_norm for k in [
+        'cay can cham soc', 'can cham soc', 'cay can cat tia', 'cat tia cay',
+        'sau benh', 'cay bi benh', 'cay sau benh', 'cay gay do', 'cham soc cay', 'tiem an rui ro'
+    ])
+
+    is_heat_island_query = not is_hot_room_query and any(k in q_norm for k in [
+        'vi tri nang nong', 'hap thu nhiet', 'hap thu nhiet cao', 'be tong hoa',
+        'nang nong', 'khu vuc nang', 'cho nang', 'nang gat', 'dao nhiet do thi'
+    ])
+
+    # ── PHÂN TÍCH KHU VỰC THIẾU CÂY XANH / CẦN BỔ SUNG BÓNG MÁT (ưu tiên cao nhất) ──
+    is_deficit_query = any(k in q_norm for k in [
+        'thieu cay', 'thieu bong mat', 'thieu bong ram', 'thieu phu xanh', 'thieu mang xanh',
+        'bo sung cay', 'bo sung bong mat', 'can phu xanh', 'cap phu xanh', 'can trong them cay',
+        'can trong cay', 'can them cay', 'can them bong mat', 'can trong bo sung',
+        'khong co bong mat', 'chua co bong mat', 'khong co bong ram', 'trong them cay',
+        'nang nong can trong', 'nang chieu can trong',
+    ])
+    if is_deficit_query:
+        _def_hour = target_hour
+        if _def_hour is None:
+            _def_hour = {"sang": 9.5, "chieu": 14.0, "toi": 13.0}.get(detected_session)
+        zones, meta = _env.analyze_tree_deficit_zones(
+            campus_id=active_campus.pk if active_campus else None,
+            target_hour=_def_hour,
+        )
+        d_results = []
+        d_polys = []
+        for z in zones:
+            d_results.append({
+                "type": "deficit_zone", "label": "Cần bổ sung cây", "icon": "🌱",
+                "id": z["id"], "name": z["name"],
+                "campus": z["campus"], "campus_pk": z["campus_pk"],
+                "kind": z["kind"], "kind_label": z["kind_label"],
+                "priority": z["priority"], "color": z["color"],
+                "total_sqm": z["total_sqm"], "unshaded_sqm": z["unshaded_sqm"],
+                "deficit_pct": z["deficit_pct"], "trees_needed": z["trees_needed"],
+                "trees_near": z["trees_near"], "surface_temp": z["surface_temp"],
+                "description": z["description"], "advice": z["advice"],
+                "env_note": f"{z['priority']} · Hở nắng {z['deficit_pct']}% · Đề xuất +{z['trees_needed']} cây · ~{z['surface_temp']}°C",
+                "lat": z["lat"], "lng": z["lng"], "geojson": z["geojson"],
+                "_score": 4000 - _env._PRIORITY_RANK[z["priority"]] * 300 + int(z["unshaded_sqm"] / 10),
+            })
+            if z["geojson"]:
+                d_polys.append({
+                    "id": z["id"], "name": z["name"], "tier": "Deficit",
+                    "priority": z["priority"], "tree_count": z["trees_needed"],
+                    "area_sqm": z["unshaded_sqm"], "deficit_pct": z["deficit_pct"],
+                    "color": z["color"], "geojson": z["geojson"],
+                    "lat": z["lat"], "lng": z["lng"],
+                    "description": z["description"] + " " + z["advice"],
+                })
+        d_results.sort(key=lambda x: -x["_score"])
+        for x in d_results:
+            x.pop("_score", None)
+        d_hints = []
+        if active_campus:
+            d_hints.append(f"Cơ sở: {active_campus.name}")
+        d_hints.append(
+            f"Khu vực cần bổ sung cây xanh (nắng {meta['hour_label']}{meta['note']} · "
+            f"{meta['air_temp']}°C · ~{meta['surface_temp']}°C bề mặt)"
+        )
+        if zones:
+            d_hints.append(f"Tổng hở nắng {meta['total_unshaded_sqm']} m² · đề xuất +{meta['total_trees_needed']} cây")
+        d_resp = {"results": d_results, "hint": " · ".join(d_hints)}
+        if d_polys:
+            d_resp["highlight_polygons"] = d_polys
+        return JsonResponse(d_resp)
+
+    is_smart_spatial_query = (
+        is_cool_query or is_hot_room_query or is_bright_query or is_thirsty_query or
+        is_high_green_query or is_low_green_query or is_general_green_density_query or
+        is_free_room_query or is_shade_query or is_tree_care_query or is_heat_island_query
+    )
+
+    # Chuẩn hóa chuỗi tìm kiếm text — loại bỏ các từ ngữ chức năng/thời gian để không bắt nhầm entity
     rem = q_norm
     if matched_campus:
         rem = rem.replace(_normalize(matched_campus.name), " ")
     if matched_building:
         rem = rem.replace(_normalize(matched_building.name), " ")
-    for stop in ["co so", "toa nha", "toa", "tang", "khu vuc", "o", "tai", "thuoc"]:
+    for stop in ["co so", "toa nha", "toa", "tang", "khu vuc", "o", "tai", "thuoc", "danh sach", "cho toi", "xem"]:
         rem = re.sub(r'(?<!\w)' + re.escape(stop) + r'(?!\w)', ' ', rem)
     if detected_level is not None:
         rem = re.sub(r'\b\d+\b', ' ', rem, count=1)
+    if m_h:
+        rem = rem.replace(m_h.group(0), ' ')
+    if m_rad:
+        rem = rem.replace(m_rad.group(0), ' ')
+    for sw in [
+        'khi hau mat', 'thoang mat', 'mat me', 'khi hau', 'de chiu', 'khi hau de chiu',
+        'nhiet do cao', 'co nhiet do cao', 'nhiet do rat cao', 'nhiet do mat', 'nhiet do',
+        'oi buc', 'ham nong', 'nong nuc', 'nong',
+        'phong trong', 'phong ranh', 'bong mat', 'ram mat', 'ban kinh',
+        'mat do phu xanh cao', 'mat do phu xanh thap', 'mat do phu xanh',
+        'phu xanh cao', 'phu xanh thap', 'do phu xanh cao', 'do phu xanh thap', 'do phu xanh',
+        'can cham soc', 'cat tia', 'nang nong', 'hap thu nhiet',
+        'khu vuc co bong mat', 'vung co bong mat', 'co bong mat'
+    ]:
+        rem = re.sub(r'(?<!\w)' + re.escape(sw) + r'(?!\w)', ' ', rem)
+    for sw in [
+        'buoi sang', 'buoi chieu', 'buoi toi', 'sang', 'chieu', 'toi',
+        'thu 2', 'thu 3', 'thu 4', 'thu 5', 'thu 6', 'thu 7',
+        'thu hai', 'thu ba', 'thu tu', 'thu bon', 'thu nam', 'thu sau', 'thu bay',
+        't2', 't3', 't4', 't5', 't6', 't7', 'cn',
+        'chu nhat', 'hom nay', 'ngay mai', 'mai',
+        'lich giang day', 'lich day', 'gio day', 'tiet day', 'ca day', 'tkb day',
+        'thoi khoa bieu', 'tkb', 'lich hoc', 'gio hoc', 'tiet hoc', 'ca hoc', 'mon hoc',
+        'thay giao', 'co giao', 'giang vien', 'thac si', 'tien si', 'pho giao su', 'giao su',
+        'thay', 'gv', 'ths', 'ts', 'pgs', 'gs'
+    ]:
+        rem = re.sub(r'(?<!\w)' + re.escape(sw) + r'(?!\w)', ' ', rem)
 
     clean_term = re.sub(r'\s+', ' ', rem).strip()
 
@@ -499,9 +717,36 @@ def map_search(request):
         core_term = re.sub(r'(?<!\w)' + re.escape(matched_green_kw) + r'(?!\w)', ' ', core_term)
     core_term = re.sub(r'\s+', ' ', core_term).strip()
 
-    is_tree_query = ('cay' in clean_term.split()) or ('cay xanh' in q_norm)
-    is_parking_query = ('bai xe' in q_norm) or ('xe' in clean_term.split())
-    is_green_query = ('mang xanh' in q_norm) or ('co' in clean_term.split()) or ('vuon' in clean_term.split()) or (detected_green_type is not None)
+    is_lecturer_query = (
+        bool(re.search(r'\b(?:lich\s+day|lich\s+giang\s+day|gio\s+day|tiet\s+day|ca\s+day|tkb\s+day)\b', q_norm))
+        or bool(re.search(r'\b(?:thay|thay\s+giao|co\s+giao|giang\s+vien|gv)\b', q_norm))
+        or bool(re.search(r'\b(?:ths|ts|pgs|gs)\b', q_norm))
+        or (bool(re.search(r'\bco\s+[a-z]+', q_norm)) and not any(w in q_norm for w in ['co so', 'co bong', 'co cay', 'co mat do', 'co nhiet', 'co gio', 'co anh sang']))
+    )
+
+    is_class_schedule_query = (
+        any(k in q_norm for k in ['lich hoc', 'tkb', 'thoi khoa bieu', 'tiet hoc', 'gio hoc', 'mon hoc'])
+        or bool(re.search(r'\blop\s+[a-z0-9_]+', q_norm))
+        or bool(re.search(r'\b\d{1,2}(?:_?dh_?|_?đh_?|_?cd_?)?[a-z]{2,6}\d*\b', q_norm))
+    )
+
+    is_schedule_query = is_class_schedule_query or is_lecturer_query
+
+    if is_schedule_query:
+        detected_room_type = None
+        matched_room_kw = None
+        is_room_intent = False
+    else:
+        is_room_intent = bool(detected_room_type) or any(w in q_norm for w in ['phong', 'giang duong', 'lab', 'thuc hanh', 've sinh'])
+
+    is_tree_query = (('cay' in clean_term.split()) or ('cay xanh' in q_norm) or ('tan cay' in q_norm) or is_tree_care_query) and not is_shade_query and not is_schedule_query
+    is_parking_query = (('bai xe' in q_norm) or ('xe' in clean_term.split()) or ('gui xe' in q_norm) or ('do xe' in q_norm) or is_heat_island_query) and not is_schedule_query
+    is_green_query = (
+        ('mang xanh' in q_norm)
+        or (detected_green_type is not None)
+        or ('co' in clean_term.split() and not is_room_intent and not is_cool_query and not is_free_room_query and not is_shade_query and not is_schedule_query)
+        or ('vuon' in clean_term.split())
+    ) and not is_schedule_query
 
     if detected_room_type or detected_green_type or is_tree_query or is_parking_query:
         target_phrase = core_term
@@ -510,253 +755,648 @@ def map_search(request):
 
     target_words = set(target_phrase.split()) if target_phrase else set()
 
-    has_specific_filter = bool(target_phrase or detected_room_type or detected_level or detected_green_type or is_tree_query or is_parking_query)
+    has_specific_filter = bool(target_phrase or detected_room_type or detected_level or detected_green_type or is_tree_query or is_parking_query or is_smart_spatial_query)
 
     results = []
+    highlight_polygons = []
+    free_rooms_group = None
+
+    # ════════════════════════════════════════════════════
+    # 0. TÌM KIẾM PHÒNG TRỐNG (FREE ROOM FINDER)
+    # ════════════════════════════════════════════════════
+    target_room_type = None
+    if is_free_room_query:
+        target_campus_pk = active_campus.pk if active_campus else None
+        target_room_type = detected_room_type
+        if any(k in q_norm for k in ['phong hoc', 'lop hoc', 'giang duong', 'phong hoc thoang mat', 'phong hoc trong']):
+            target_room_type = 'classroom'
+        elif any(k in q_norm for k in ['thuc hanh', 'lab', 'phong thuc hanh']):
+            target_room_type = 'lab'
+        elif any(k in q_norm for k in ['van phong', 'phong lam viec']):
+            target_room_type = 'office'
+
+        free_rooms_group = _sched.find_free_rooms(
+            campus_id=target_campus_pk,
+            day=detected_day,
+            session=detected_session,
+            building_id=matched_building.pk if matched_building else None,
+            room_type=target_room_type,
+        )
+        free_room_label = "Phòng học trống" if target_room_type == 'classroom' else ("Phòng thực hành trống" if target_room_type == 'lab' else "Phòng trống")
+        free_rooms_group["room_label"] = free_room_label.lower()
+        room_ids = [r["room_id"] for r in free_rooms_group.get("free_rooms", [])]
+        rooms_dict = {r.pk: r for r in Room.objects.filter(pk__in=room_ids).select_related("floor__building__campus")}
+
+        # Xác định khung giờ đánh giá vi khí hậu
+        now_dt = timezone.localtime(timezone.now())
+        if target_hour is not None:
+            hour_eval = target_hour
+        elif detected_session == "sang":
+            hour_eval = 9.5
+        elif detected_session == "chieu":
+            hour_eval = 14.0
+        elif detected_session == "toi":
+            hour_eval = 18.5
+        elif 7.0 <= (now_dt.hour + now_dt.minute / 60.0) <= 17.0:
+            hour_eval = now_dt.hour + now_dt.minute / 60.0
+        else:
+            # Ngoài giờ học ban ngày (ví dụ tra cứu buổi tối cho ngày học), dùng 10h00 đại diện cho giờ học ban ngày
+            hour_eval = 10.0
+
+        is_climate_filtering = bool(is_cool_query or is_ideal_study_query or is_bright_query or is_hot_room_query)
+        collected_evals = []
+
+        for r_info in free_rooms_group.get("free_rooms", []):
+            base_score = 3500
+            env_note = f"✅ Trống {free_rooms_group['session_label']} ({free_rooms_group['day_label']})"
+            is_matched_climate = True
+
+            room_obj = rooms_dict.get(r_info["room_id"])
+            if room_obj and is_climate_filtering:
+                pred = _env.predict_room_environment(room_obj, target_hour=hour_eval)
+                eval_info = pred.get("evaluation") or {}
+                spatial_info = pred.get("spatial") or {}
+                t = pred.get("temperature", 30.0)
+                lux = pred.get("light_intensity", 500)
+                sc = eval_info.get("score") or 0
+                badge = eval_info.get("badge", "Mát mẻ")
+                status_level = eval_info.get("status_level", "normal")
+
+                if is_hot_room_query:
+                    if t < 33.0 and status_level != "warning":
+                        is_matched_climate = False
+                    comfort_bonus = int((t - 25.0) * 80)
+                    base_score += comfort_bonus
+                    env_note = (
+                        f"✅ Trống {free_rooms_group['session_label']} · "
+                        f"🔥 Oi bức ({t}°C lúc {pred['time_label']} · {spatial_info.get('tier_label', '')})"
+                    )
+                elif is_bright_query and not (is_cool_query or is_ideal_study_query):
+                    if lux < 350:
+                        is_matched_climate = False
+                    base_score += int(lux)
+                    env_note = (
+                        f"✅ Trống {free_rooms_group['session_label']} · "
+                        f"☀️ Đủ sáng ({int(lux)} Lux lúc {pred['time_label']} · {t}°C)"
+                    )
+                else:
+                    # is_cool_query hoặc is_ideal_study_query:
+                    # Lọc phòng thoáng mát/khí hậu tốt: loại bỏ các phòng oi bức nhiệt độ cao
+                    if status_level == "warning" and t > 33.5:
+                        is_matched_climate = False
+                    comfort_bonus = int((35.0 - t) * 60) + sc
+                    base_score += comfort_bonus
+                    env_note = (
+                        f"✅ Trống {free_rooms_group['session_label']} · "
+                        f"{badge} ({t}°C lúc {pred['time_label']} · {int(lux)} Lux · {spatial_info.get('tier_label', '')})"
+                    )
+
+            collected_evals.append((r_info, base_score, env_note, is_matched_climate))
+
+        # Nếu có điều kiện vi khí hậu, lọc danh sách phòng
+        if is_climate_filtering:
+            matching_items = [item for item in collected_evals if item[3]]
+            # Fallback an toàn: nếu không có phòng nào thỏa điều kiện khắt khe, lấy top phòng có điểm tốt nhất
+            if not matching_items and collected_evals:
+                collected_evals.sort(key=lambda x: -x[1])
+                matching_items = collected_evals[:5]
+            filtered_free_rooms = matching_items
+        else:
+            filtered_free_rooms = collected_evals
+
+        # Đồng bộ lại free_rooms_group (hộp gợi ý tầng và tổng số phòng trống)
+        if is_climate_filtering:
+            rebuilt_rooms = [item[0] for item in filtered_free_rooms]
+            filtered_buildings_dict = {}
+            for r_item in rebuilt_rooms:
+                b_id = r_item.get("building_id")
+                fl_id = r_item.get("floor_id")
+                if not b_id or not fl_id:
+                    continue
+                b_entry = filtered_buildings_dict.setdefault(b_id, {
+                    "building_id": b_id,
+                    "building_name": r_item.get("building_name", ""),
+                    "campus_pk": r_item.get("campus_pk"),
+                    "campus_name": r_item.get("campus_name", ""),
+                    "floors": {}
+                })
+                f_entry = b_entry["floors"].setdefault(fl_id, {
+                    "floor_id": fl_id,
+                    "floor_name": r_item.get("floor_name", ""),
+                    "level": r_item.get("level", 1),
+                    "rooms": []
+                })
+                f_entry["rooms"].append(r_item)
+
+            new_buildings_tree = []
+            for b_id, b_info in filtered_buildings_dict.items():
+                fl_list = list(b_info["floors"].values())
+                fl_list.sort(key=lambda x: x["level"])
+                new_buildings_tree.append({
+                    "building_id": b_info["building_id"],
+                    "building_name": b_info["building_name"],
+                    "campus_pk": b_info["campus_pk"],
+                    "campus_name": b_info["campus_name"],
+                    "floors": fl_list,
+                    "total_free": sum(len(f["rooms"]) for f in fl_list),
+                })
+
+            free_rooms_group["buildings"] = new_buildings_tree
+            free_rooms_group["total_free"] = len(rebuilt_rooms)
+            free_rooms_group["free_rooms"] = rebuilt_rooms
+
+            if is_hot_room_query:
+                prefix = "phòng học nhiệt độ cao trống" if target_room_type == 'classroom' else ("phòng thực hành nhiệt độ cao trống" if target_room_type == 'lab' else "phòng nhiệt độ cao trống")
+            elif is_bright_query and not (is_cool_query or is_ideal_study_query):
+                prefix = "phòng học đủ sáng trống" if target_room_type == 'classroom' else "phòng đủ sáng trống"
+            else:
+                prefix = "phòng học thoáng mát trống" if target_room_type == 'classroom' else ("phòng thực hành thoáng mát trống" if target_room_type == 'lab' else "phòng thoáng mát trống")
+            free_rooms_group["room_label"] = prefix
+
+        for r_info, base_score, env_note, _ in filtered_free_rooms:
+            results.append({
+                "type": "free_room", "label": free_room_label, "icon": "🚪",
+                "id": r_info["room_id"], "name": r_info["name"],
+                "campus": r_info["campus_name"], "campus_pk": r_info["campus_pk"],
+                "building_id": r_info["building_id"],
+                "building_name": r_info["building_name"],
+                "floor_id": r_info["floor_id"],
+                "floor_name": r_info["floor_name"],
+                "level": r_info["level"],
+                "room_type": r_info["room_type"],
+                "room_type_label": r_info["room_type_label"],
+                "env_note": env_note,
+                "lat": r_info["lat"], "lng": r_info["lng"],
+                "_score": base_score,
+            })
+
+    # ════════════════════════════════════════════════════
+    # 0.1 TÌM KIẾM CỤM TÁN CÂY BÓNG MÁT (SHADE CANOPY CLUSTERS)
+    # ════════════════════════════════════════════════════
+    near_name = ""
+    if is_shade_query:
+        target_campus_pk = active_campus.pk if active_campus else None
+        near_landmark = _env.find_landmark(q_norm, target_campus_pk)
+        near_wkt = near_landmark["geom_wkt"] if near_landmark else None
+        near_name = near_landmark["name"] if near_landmark else ""
+
+        clusters = _env.find_shade_canopy_clusters(
+            campus_id=target_campus_pk,
+            radius_m=min(detected_radius, 7.0),
+            near_wkt=near_wkt,
+            near_name=near_name,
+            user_proximity_dist=detected_radius if m_rad else None,
+        )
+        for c in clusters:
+            results.append({
+                "type": "shade_zone", "label": "Bóng mát", "icon": "🌳",
+                "id": c["id"], "name": c["name"],
+                "species": c["species_list"],
+                "campus": c["campus"], "campus_pk": c["campus_pk"],
+                "tree_count": c["tree_count"],
+                "area_sqm": c["area_sqm"],
+                "search_radius_m": c["search_radius_m"],
+                "canopy_radius_m": c["canopy_radius_m"],
+                "description": c["description"],
+                "env_note": c["badge"],
+                "lat": c["lat"], "lng": c["lng"],
+                "geojson": c["geojson"],
+                "_score": 3800 + c["tree_count"] * 20,
+            })
+            if c.get("geojson"):
+                highlight_polygons.append({
+                    "id": c["id"],
+                    "name": c["name"],
+                    "tier": "Shade",
+                    "tree_count": c["tree_count"],
+                    "area_sqm": c["area_sqm"],
+                    "color": "#16a34a",
+                    "geojson": c["geojson"],
+                    "lat": c["lat"],
+                    "lng": c["lng"],
+                    "description": c["description"],
+                })
+
+    # ════════════════════════════════════════════════════
+    # 0.2 TÌM KIẾM CÂY CẦN CHĂM SÓC (TREE CARE)
+    # ════════════════════════════════════════════════════
+    if is_tree_care_query:
+        tree_care_qs = Tree.objects.filter(geom__isnull=False)
+        if active_campus:
+            tree_care_qs = tree_care_qs.filter(campus=active_campus)
+        target_trees = list(tree_care_qs.filter(health_status='needs_care').select_related("campus"))
+        if not target_trees:
+            target_trees = list(tree_care_qs.select_related("campus")[:3])
+        for t in target_trees:
+            results.append({
+                "type": "tree", "label": "Cây cần chăm sóc", "icon": "⚠️",
+                "id": t.pk, "name": t.species or "Cây xanh",
+                "campus": t.campus.name if t.campus else "",
+                "campus_pk": t.campus_id,
+                "health": HEALTH.get(t.health_status, t.health_status),
+                "description": t.description or "Cây cần cắt tỉa cành vươn cao, kiểm tra sâu bệnh và gia cố rễ trước mùa mưa bão.",
+                "env_note": "⚠️ CẦN CHĂM SÓC: Đề xuất kiểm tra và cắt tỉa cành",
+                "lat": t.geom.y, "lng": t.geom.x,
+                "_score": 3900,
+                "images": [
+                    t.image_1.name if t.image_1 else None,
+                    t.image_2.name if t.image_2 else None,
+                    t.image_3.name if t.image_3 else None,
+                ],
+            })
+
+    # ════════════════════════════════════════════════════
+    # 0.3 TÌM KIẾM VỊ TRÍ NẮNG NÓNG (HEAT ISLAND)
+    # ════════════════════════════════════════════════════
+    if is_heat_island_query:
+        p_qs = ParkingArea.objects.filter(geom__isnull=False)
+        if active_campus:
+            p_qs = p_qs.filter(campus=active_campus)
+        for p in p_qs.select_related("campus"):
+            c = p.geom.centroid
+            results.append({
+                "type": "parking", "label": "Khu vực nắng nóng", "icon": "☀️",
+                "id": p.pk, "name": p.name,
+                "campus": p.campus.name if p.campus else "",
+                "campus_pk": p.campus_id,
+                "capacity": p.capacity,
+                "description": "Bề mặt bê tông hóa hấp thụ nhiệt cao, không có tán cây che chắn (nhiệt độ bề mặt trưa >38°C). Đề xuất trồng bổ sung cây hoặc mái che.",
+                "env_note": "☀️ NẮNG NÓNG: Bề mặt hấp thụ nhiệt cao (Thiếu cây che phủ)",
+                "lat": c.y, "lng": c.x,
+                "_score": 3800,
+                "images": [
+                    p.image_1.name if p.image_1 else None,
+                    p.image_2.name if p.image_2 else None,
+                    p.image_3.name if p.image_3 else None,
+                ],
+            })
 
     # ════════════════════════════════════════════════════
     # 1. TÌM PHÒNG (ROOM)
     # ════════════════════════════════════════════════════
-    room_qs = Room.objects.select_related("floor__building__campus")
-    if matched_campus:
-        room_qs = room_qs.filter(floor__building__campus=matched_campus)
-    if matched_building:
-        room_qs = room_qs.filter(floor__building=matched_building)
-    if detected_level is not None:
-        room_qs = room_qs.filter(floor__level=detected_level)
-    if detected_room_type:
-        room_qs = room_qs.filter(room_type=detected_room_type)
+    if (not is_free_room_query and not is_schedule_query and
+        not is_high_green_query and not is_low_green_query and not is_general_green_density_query and
+        not is_shade_query and not is_tree_care_query and not is_heat_island_query):
+        room_qs = Room.objects.select_related("floor__building__campus")
+        if active_campus:
+            room_qs = room_qs.filter(floor__building__campus=active_campus)
+        if matched_building:
+            room_qs = room_qs.filter(floor__building=matched_building)
+        if detected_level is not None:
+            room_qs = room_qs.filter(floor__level=detected_level)
+        if detected_room_type:
+            if detected_room_type == 'classroom':
+                room_qs = room_qs.filter(room_type__in=['classroom', 'lab'])
+            else:
+                room_qs = room_qs.filter(room_type=detected_room_type)
+        elif is_hot_room_query and any(k in q_norm for k in ['phong hoc', 'lop hoc', 'giang duong']):
+            room_qs = room_qs.filter(room_type__in=['classroom', 'lab'])
 
-    for obj in room_qs:
-        if not obj.geom:
-            continue
-        fl = obj.floor
-        bld = fl.building if fl else None
-        campus = bld.campus if bld else None
-        campus_name = campus.name if campus else ""
-        floor_name = fl.name or f"Tầng {fl.level}" if fl else ""
+        # Xác định nhãn phân loại (Phòng học / Phòng thực hành / Văn phòng / Phòng)
+        if detected_room_type == 'classroom' or any(k in q_norm for k in ['phong hoc', 'lop hoc', 'giang duong']):
+            item_label = "Phòng học"
+        elif detected_room_type == 'lab' or any(k in q_norm for k in ['thuc hanh', 'lab']):
+            item_label = "Phòng thực hành"
+        elif detected_room_type == 'office' or any(k in q_norm for k in ['van phong', 'phong lam viec']):
+            item_label = "Văn phòng"
+        else:
+            item_label = "Phòng"
 
-        name_norm = _normalize(obj.name)
-        desc_norm = _normalize(obj.description)
-        score = 0
-        if detected_room_type and obj.room_type == detected_room_type:
-            score = 2000
-            if target_phrase:
-                score += match_entity(target_phrase, target_words, name_norm, desc_norm)
-        elif target_phrase:
-            score = match_entity(target_phrase, target_words, name_norm, desc_norm)
-        elif not has_specific_filter:
-            score = 400
+        for obj in room_qs:
+            if not obj.geom:
+                continue
+            fl = obj.floor
+            bld = fl.building if fl else None
+            campus = bld.campus if bld else None
+            campus_name = campus.name if campus else ""
+            floor_name = fl.name or f"Tầng {fl.level}" if fl else ""
 
-        if score > 0:
-            if matched_campus and campus == matched_campus:
-                score += 200
-            elif selected_campus and campus == selected_campus:
-                score += 150
-            if matched_building and bld == matched_building:
-                score += 100
-            if detected_level is not None and fl and fl.level == detected_level:
-                score += 200
+            name_norm = _normalize(obj.name)
+            desc_norm = _normalize(obj.description)
+            score = 0
+            env_note = ""
 
-            results.append({
-                "type": "room", "label": "Phòng", "icon": "🚪",
-                "id": obj.pk, "name": obj.name,
-                "campus": campus_name, "campus_pk": campus.pk if campus else None,
-                "building_id": bld.pk if bld else None,
-                "building_name": bld.name if bld else "",
-                "floor_id": fl.pk if fl else None,
-                "floor_name": floor_name,
-                "room_type": obj.room_type,
-                "room_type_label": ROOM_TYPE_LABELS.get(obj.room_type, obj.room_type),
-                "lat": obj.geom.y, "lng": obj.geom.x, "_score": score,
-                "images": [
-                    obj.image_1.name if obj.image_1 else None,
-                    obj.image_2.name if obj.image_2 else None,
-                    obj.image_3.name if obj.image_3 else None,
-                ],
-            })
+            if is_hot_room_query:
+                hour_eval = target_hour if target_hour is not None else (timezone.localtime(timezone.now()).hour + timezone.localtime(timezone.now()).minute / 60.0)
+                if target_hour is None and (hour_eval < 7.0 or hour_eval > 18.0):
+                    hour_eval = 13.0
+                pred = _env.predict_room_environment(obj, target_hour=hour_eval)
+                eval_info = pred.get("evaluation") or {}
+                spatial_info = pred.get("spatial") or {}
+                t = pred.get("temperature", 30.0)
+                lux = pred.get("light_intensity", 500)
+                badge = eval_info.get("badge", "Oi bức")
+
+                # Sắp xếp ưu tiên: phòng có nhiệt độ cao xếp trước
+                score = 3200 + int((t - 25.0) * 80) + int(lux // 50)
+                if t >= 31.0:
+                    env_note = f"🔥 Oi bức ({t}°C lúc {pred['time_label']} · {spatial_info.get('tier_label', '')} · Cần bật điều hòa/quạt)"
+                elif t >= 29.5:
+                    env_note = f"☀️ Nhiệt độ khá cao ({t}°C lúc {pred['time_label']} · {spatial_info.get('tier_label', '')})"
+                else:
+                    env_note = f"🌤️ Nhiệt độ {t}°C lúc {pred['time_label']} · {spatial_info.get('tier_label', '')}"
+
+            elif is_cool_query or is_ideal_study_query:
+                hour_eval = target_hour if target_hour is not None else (timezone.localtime(timezone.now()).hour + timezone.localtime(timezone.now()).minute / 60.0)
+                pred = _env.predict_room_environment(obj, target_hour=hour_eval)
+                eval_info = pred.get("evaluation") or {}
+                spatial_info = pred.get("spatial") or {}
+                t = pred.get("temperature", 30.0)
+                lux = pred.get("light_intensity", 500)
+                sc = eval_info.get("score") or 0
+                badge = eval_info.get("badge", "Mát mẻ")
+
+                if is_ideal_study_query:
+                    score = 3200 + int((35.0 - t) * 50) + sc + (200 if 350 <= lux <= 850 else 0)
+                    env_note = f"🌟 {badge} (Điểm: {sc}/100 · {t}°C lúc {pred['time_label']} · {int(lux)} Lux · {spatial_info.get('tier_label', '')})"
+                else:
+                    score = 3000 + int((35.0 - t) * 60) + sc
+                    env_note = f"🌟 {badge} ({t}°C lúc {pred['time_label']} · {spatial_info.get('tier_label', '')})"
+            elif is_bright_query:
+                env_data = _env.get_environment("room", obj.pk)
+                latest = env_data.get("latest") or {}
+                lux = latest.get("light_intensity", 0) if latest else 0
+                if 300 <= lux <= 1200:
+                    score = 2500 + int(lux) // 10
+                    env_note = f"☀️ Đủ sáng tự nhiên ({int(lux)} Lux · Chuẩn học tập)"
+            elif detected_room_type and obj.room_type == detected_room_type:
+                score = 2000
+                if target_phrase:
+                    score += match_entity(target_phrase, target_words, name_norm, desc_norm)
+            elif target_phrase:
+                score = match_entity(target_phrase, target_words, name_norm, desc_norm)
+            elif not has_specific_filter:
+                score = 400
+
+            if score > 0:
+                if matched_campus and campus == matched_campus:
+                    score += 200
+                elif active_campus and campus == active_campus:
+                    score += 150
+                if matched_building and bld == matched_building:
+                    score += 100
+                if detected_level is not None and fl and fl.level == detected_level:
+                    score += 200
+
+                results.append({
+                    "type": "room", "label": item_label, "icon": "🚪",
+                    "id": obj.pk, "name": obj.name,
+                    "campus": campus_name, "campus_pk": campus.pk if campus else None,
+                    "building_id": bld.pk if bld else None,
+                    "building_name": bld.name if bld else "",
+                    "floor_id": fl.pk if fl else None,
+                    "floor_name": floor_name,
+                    "room_type": obj.room_type,
+                    "room_type_label": ROOM_TYPE_LABELS.get(obj.room_type, obj.room_type),
+                    "env_note": env_note,
+                    "lat": obj.geom.y, "lng": obj.geom.x, "_score": score,
+                    "images": [
+                        obj.image_1.name if obj.image_1 else None,
+                        obj.image_2.name if obj.image_2 else None,
+                        obj.image_3.name if obj.image_3 else None,
+                    ],
+                })
+
+    # Nếu là một trong các tìm kiếm chuyên sâu, chỉ tập trung hiển thị đối tượng của truy vấn đó
+    suppress_outdoor = (
+        is_room_intent or is_schedule_query or is_free_room_query or is_cool_query or is_hot_room_query or is_bright_query or is_ideal_study_query or
+        is_shade_query or is_tree_care_query or is_heat_island_query or is_high_green_query or is_low_green_query or is_general_green_density_query
+    ) and not (
+        (is_tree_query and not is_tree_care_query) or
+        (is_parking_query and not is_heat_island_query) or
+        (is_green_query and not (is_high_green_query or is_low_green_query or is_general_green_density_query))
+    )
 
     # ════════════════════════════════════════════════════
     # 2. BÃI XE (PARKING)
     # ════════════════════════════════════════════════════
-    park_qs = ParkingArea.objects.select_related("campus")
-    if matched_campus:
-        park_qs = park_qs.filter(campus=matched_campus)
+    if not suppress_outdoor and not is_heat_island_query:
+        park_qs = ParkingArea.objects.select_related("campus")
+        if active_campus:
+            park_qs = park_qs.filter(campus=active_campus)
 
-    for obj in park_qs:
-        if not obj.geom:
-            continue
-        c = obj.geom.centroid
-        campus_name = obj.campus.name if obj.campus else ""
-        name_norm = _normalize(obj.name)
-        desc_norm = _normalize(obj.description)
-        score = 0
-        if target_phrase:
-            score = match_entity(target_phrase, target_words, name_norm, desc_norm)
-        elif is_parking_query:
-            score = 2000
-        elif not has_specific_filter:
-            score = 500
+        for obj in park_qs:
+            if not obj.geom:
+                continue
+            c = obj.geom.centroid
+            campus_name = obj.campus.name if obj.campus else ""
+            name_norm = _normalize(obj.name)
+            desc_norm = _normalize(obj.description)
+            score = 0
+            if target_phrase:
+                score = match_entity(target_phrase, target_words, name_norm, desc_norm)
+            elif is_parking_query:
+                score = 2000
+            elif not has_specific_filter:
+                score = 500
 
-        if score > 0:
-            if matched_campus and obj.campus == matched_campus:
-                score += 200
-            elif selected_campus and obj.campus == selected_campus:
-                score += 150
-            results.append({
-                "type": "parking", "label": "Bãi xe", "icon": "🅿️",
-                "id": obj.pk, "name": obj.name,
-                "campus": campus_name, "campus_pk": obj.campus_id,
-                "capacity": obj.capacity,
-                "description": obj.description,
-                "lat": c.y, "lng": c.x, "_score": score,
-                "images": [
-                    obj.image_1.name if obj.image_1 else None,
-                    obj.image_2.name if obj.image_2 else None,
-                    obj.image_3.name if obj.image_3 else None,
-                ],
-            })
+            if score > 0:
+                if active_campus and obj.campus == active_campus:
+                    score += 200
+                results.append({
+                    "type": "parking", "label": "Bãi xe", "icon": "🅿️",
+                    "id": obj.pk, "name": obj.name,
+                    "campus": campus_name, "campus_pk": obj.campus_id,
+                    "capacity": obj.capacity,
+                    "description": obj.description,
+                    "lat": c.y, "lng": c.x, "_score": score,
+                    "images": [
+                        obj.image_1.name if obj.image_1 else None,
+                        obj.image_2.name if obj.image_2 else None,
+                        obj.image_3.name if obj.image_3 else None,
+                    ],
+                })
 
     # ════════════════════════════════════════════════════
     # 3. CÂY XANH (TREE)
     # ════════════════════════════════════════════════════
-    tree_qs = Tree.objects.select_related("campus")
-    if matched_campus:
-        tree_qs = tree_qs.filter(campus=matched_campus)
+    if not suppress_outdoor and not is_tree_care_query and not is_shade_query:
+        tree_qs = Tree.objects.select_related("campus")
+        if active_campus:
+            tree_qs = tree_qs.filter(campus=active_campus)
 
-    for obj in tree_qs:
-        if not obj.geom:
-            continue
-        campus_name = obj.campus.name if obj.campus else ""
-        spec_norm = _normalize(obj.species)
-        desc_norm = _normalize(obj.description)
-        score = 0
+        for obj in tree_qs:
+            if not obj.geom:
+                continue
+            campus_name = obj.campus.name if obj.campus else ""
+            spec_norm = _normalize(obj.species)
+            desc_norm = _normalize(obj.description)
+            score = 0
 
-        tree_target = target_phrase
-        if tree_target.startswith("cay "):
-            tree_target_core = tree_target[4:].strip()
-        else:
-            tree_target_core = tree_target
+            tree_target = target_phrase
+            if tree_target.startswith("cay "):
+                tree_target_core = tree_target[4:].strip()
+            else:
+                tree_target_core = tree_target
 
-        if tree_target:
-            score = match_entity(tree_target, target_words, spec_norm, desc_norm)
-            if score == 0 and tree_target_core:
-                score = match_entity(tree_target_core, set(tree_target_core.split()), spec_norm, desc_norm)
-        elif is_tree_query:
-            score = 2000
-        elif not has_specific_filter:
-            score = 500
+            if tree_target:
+                score = match_entity(tree_target, target_words, spec_norm, desc_norm)
+                if score == 0 and tree_target_core:
+                    score = match_entity(tree_target_core, set(tree_target_core.split()), spec_norm, desc_norm)
+            elif is_tree_query:
+                score = 2000
+            elif not has_specific_filter:
+                score = 500
 
-        if score > 0:
-            if matched_campus and obj.campus == matched_campus:
-                score += 200
-            elif selected_campus and obj.campus == selected_campus:
-                score += 150
-            results.append({
-                "type": "tree", "label": "Cây xanh", "icon": "🌳",
-                "id": obj.pk, "name": obj.species or "Cây xanh",
-                "campus": campus_name, "campus_pk": obj.campus_id,
-                "health": HEALTH.get(obj.health_status, obj.health_status),
-                "description": obj.description,
-                "lat": obj.geom.y, "lng": obj.geom.x, "_score": score,
-                "images": [
-                    obj.image_1.name if obj.image_1 else None,
-                    obj.image_2.name if obj.image_2 else None,
-                    obj.image_3.name if obj.image_3 else None,
-                ],
-            })
+            if score > 0:
+                if active_campus and obj.campus == active_campus:
+                    score += 200
+                results.append({
+                    "type": "tree", "label": "Cây xanh", "icon": "🌳",
+                    "id": obj.pk, "name": obj.species or "Cây xanh",
+                    "campus": campus_name, "campus_pk": obj.campus_id,
+                    "health": HEALTH.get(obj.health_status, obj.health_status),
+                    "description": obj.description,
+                    "lat": obj.geom.y, "lng": obj.geom.x, "_score": score,
+                    "images": [
+                        obj.image_1.name if obj.image_1 else None,
+                        obj.image_2.name if obj.image_2 else None,
+                        obj.image_3.name if obj.image_3 else None,
+                    ],
+                })
 
     # ════════════════════════════════════════════════════
-    # 4. MẢNG XANH (GREEN)
+    # 4. MẢNG XANH (GREEN) & PHÂN TÍCH MẬT ĐỘ PHỦ XANH KHOA HỌC
     # ════════════════════════════════════════════════════
-    green_qs = GreenArea.objects.select_related("campus")
-    if matched_campus:
-        green_qs = green_qs.filter(campus=matched_campus)
+    if is_high_green_query or is_low_green_query or is_general_green_density_query:
+        green_analysis = _env.analyze_green_canopy_density(campus_id=active_campus.pk if active_campus else None)
+        for g in green_analysis:
+            tier = g["tier"]
+            include = False
+            if is_high_green_query and tier == "Cao":
+                include = True
+                score = 3800 + g["tree_count"] * 20
+            elif is_low_green_query and tier == "Thấp":
+                include = True
+                score = 3800 + int(g["area_sqm"])
+            elif is_general_green_density_query:
+                include = True
+                score = 3700 if tier == "Cao" else (3500 if tier == "Trung bình" else 3300)
 
-    for obj in green_qs:
-        if not obj.geom:
-            continue
-        c = obj.geom.centroid
-        campus_name = obj.campus.name if obj.campus else ""
-        name_norm = _normalize(obj.name)
-        desc_norm = _normalize(obj.description)
-        score = 0
-        if detected_green_type and obj.type == detected_green_type:
-            score = 2000
-            if target_phrase:
-                score += match_entity(target_phrase, target_words, name_norm, desc_norm)
-        elif target_phrase:
-            score = match_entity(target_phrase, target_words, name_norm, desc_norm)
-        elif is_green_query:
-            score = 1800
-        elif not has_specific_filter:
-            score = 500
+            if include:
+                env_note = f"{g['badge']}: {g['tree_count']} cây · {g['area_sqm']} m² ({g['tier_label']})"
+                if g.get("geojson"):
+                    highlight_polygons.append({
+                        "id": g["id"],
+                        "name": g["name"],
+                        "tier": tier,
+                        "tree_count": g["tree_count"],
+                        "area_sqm": g["area_sqm"],
+                        "color": g["color"],
+                        "geojson": g["geojson"],
+                        "lat": g["lat"],
+                        "lng": g["lng"],
+                        "description": f"{env_note}. {g['advice']}",
+                    })
+                results.append({
+                    "type": "green", "label": "Mảng xanh", "icon": "🌿",
+                    "id": g["id"], "name": g["name"],
+                    "campus": g["campus"], "campus_pk": g["campus_pk"],
+                    "lat": g["lat"], "lng": g["lng"],
+                    "detail_type": GREEN_LABELS.get(g["type"], g["type"]),
+                    "description": g["advice"],
+                    "env_note": env_note,
+                    "geojson": g["geojson"],
+                    "_score": score,
+                })
 
-        if score > 0:
-            if matched_campus and obj.campus == matched_campus:
-                score += 200
-            elif selected_campus and obj.campus == selected_campus:
-                score += 150
-            results.append({
-                "type": "green", "label": "Mảng xanh", "icon": "🌿",
-                "id": obj.pk, "name": obj.name,
-                "campus": campus_name, "campus_pk": obj.campus_id,
-                "lat": c.y, "lng": c.x,
-                "detail_type": GREEN_LABELS.get(obj.type, obj.type),
-                "description": obj.description,
-                "_score": score,
-                "images": [
-                    obj.image_1.name if obj.image_1 else None,
-                    obj.image_2.name if obj.image_2 else None,
-                    obj.image_3.name if obj.image_3 else None,
-                ],
-            })
+    elif not suppress_outdoor:
+        green_qs = GreenArea.objects.select_related("campus")
+        if active_campus:
+            green_qs = green_qs.filter(campus=active_campus)
+
+        for obj in green_qs:
+            if not obj.geom:
+                continue
+            c = obj.geom.centroid
+            campus_name = obj.campus.name if obj.campus else ""
+            name_norm = _normalize(obj.name)
+            desc_norm = _normalize(obj.description)
+            score = 0
+            env_note = ""
+
+            if is_thirsty_query:
+                env_data = _env.get_environment("green_area", obj.pk)
+                eval_info = env_data.get("evaluation") or {}
+                latest = env_data.get("latest") or {}
+                score = 2800 if eval_info.get("is_stressed") else 2100
+                temp_str = f"{latest.get('temperature', '')}°C" if latest else ""
+                hum_str = f"Độ ẩm {latest.get('humidity', '')}%" if latest else ""
+                env_note = f"{eval_info.get('badge', 'Cảnh báo')} ({temp_str} · {hum_str})"
+            elif detected_green_type and obj.type == detected_green_type:
+                score = 2000
+                if target_phrase:
+                    score += match_entity(target_phrase, target_words, name_norm, desc_norm)
+            elif target_phrase:
+                score = match_entity(target_phrase, target_words, name_norm, desc_norm)
+            elif is_green_query:
+                score = 1800
+            elif not has_specific_filter:
+                score = 500
+
+            if score > 0:
+                if active_campus and obj.campus == active_campus:
+                    score += 200
+                results.append({
+                    "type": "green", "label": "Mảng xanh", "icon": "🌿",
+                    "id": obj.pk, "name": obj.name,
+                    "campus": campus_name, "campus_pk": obj.campus_id,
+                    "lat": c.y, "lng": c.x,
+                    "detail_type": GREEN_LABELS.get(obj.type, obj.type),
+                    "description": obj.description,
+                    "env_note": env_note,
+                    "_score": score,
+                    "images": [
+                        obj.image_1.name if obj.image_1 else None,
+                        obj.image_2.name if obj.image_2 else None,
+                        obj.image_3.name if obj.image_3 else None,
+                    ],
+                })
 
     # ════════════════════════════════════════════════════
     # 5. TÒA NHÀ (BUILDING)
     # ════════════════════════════════════════════════════
-    bld_candidates = Building.objects.select_related("campus")
-    if matched_campus:
-        bld_candidates = bld_candidates.filter(campus=matched_campus)
+    if not suppress_outdoor or matched_building:
+        bld_candidates = Building.objects.select_related("campus")
+        if active_campus:
+            bld_candidates = bld_candidates.filter(campus=active_campus)
 
-    for obj in bld_candidates:
-        if not obj.geom:
-            continue
-        c = obj.geom.centroid
-        campus_name = obj.campus.name if obj.campus else ""
-        name_norm = _normalize(obj.name)
-        score = 0
-        if matched_building and obj == matched_building:
-            score = 2200 if not target_phrase else 1400
-        elif target_phrase:
-            score = match_entity(target_phrase, target_words, name_norm)
-        elif not has_specific_filter:
-            score = 600
+        for obj in bld_candidates:
+            if not obj.geom:
+                continue
+            c = obj.geom.centroid
+            campus_name = obj.campus.name if obj.campus else ""
+            name_norm = _normalize(obj.name)
+            score = 0
+            if matched_building and obj == matched_building:
+                score = 2200 if not target_phrase else 1400
+            elif target_phrase:
+                score = match_entity(target_phrase, target_words, name_norm)
+            elif not has_specific_filter:
+                score = 600
 
-        if score > 0:
-            if matched_campus and obj.campus == matched_campus:
-                score += 200
-            elif selected_campus and obj.campus == selected_campus:
-                score += 150
-            results.append({
-                "type": "building", "label": "Tòa nhà", "icon": "🏢",
-                "id": obj.pk, "name": obj.name,
-                "campus": campus_name, "campus_pk": obj.campus_id,
-                "lat": c.y, "lng": c.x, "_score": score,
-                "images": [
-                    obj.image_1.name if obj.image_1 else None,
-                    obj.image_2.name if obj.image_2 else None,
-                    obj.image_3.name if obj.image_3 else None,
-                ],
-            })
+            if score > 0:
+                if active_campus and obj.campus == active_campus:
+                    score += 200
+                results.append({
+                    "type": "building", "label": "Tòa nhà", "icon": "🏢",
+                    "id": obj.pk, "name": obj.name,
+                    "campus": campus_name, "campus_pk": obj.campus_id,
+                    "lat": c.y, "lng": c.x, "_score": score,
+                    "images": [
+                        obj.image_1.name if obj.image_1 else None,
+                        obj.image_2.name if obj.image_2 else None,
+                        obj.image_3.name if obj.image_3 else None,
+                    ],
+                })
 
     # ════════════════════════════════════════════════════
     # 6. TẦNG (FLOOR)
     # ════════════════════════════════════════════════════
-    if detected_level is not None:
+    if detected_level is not None and not is_free_room_query:
         floor_qs = Floor.objects.select_related("building__campus")
-        if matched_campus:
-            floor_qs = floor_qs.filter(building__campus=matched_campus)
+        if active_campus:
+            floor_qs = floor_qs.filter(building__campus=active_campus)
         if matched_building:
             floor_qs = floor_qs.filter(building=matched_building)
         floor_qs = floor_qs.filter(level=detected_level)
@@ -768,10 +1408,8 @@ def map_search(request):
             bld = obj.building
             campus_name = bld.campus.name if bld and bld.campus else ""
             score = 1600 if not target_phrase else 1000
-            if matched_campus and bld and bld.campus == matched_campus:
+            if active_campus and bld and bld.campus == active_campus:
                 score += 200
-            elif selected_campus and bld and bld.campus == selected_campus:
-                score += 150
             if matched_building and bld == matched_building:
                 score += 100
 
@@ -788,37 +1426,120 @@ def map_search(request):
     # ════════════════════════════════════════════════════
     # 7. KHUÔN VIÊN (CAMPUS)
     # ════════════════════════════════════════════════════
-    if matched_campus and not has_specific_filter:
-        if matched_campus.geom:
-            c = matched_campus.geom.centroid
-            results.append({
-                "type": "campus", "label": "Khuôn viên", "icon": "🏫",
-                "id": matched_campus.pk, "name": matched_campus.name, "campus": matched_campus.name,
-                "lat": c.y, "lng": c.x, "_score": 1500,
-                "images": [
-                    matched_campus.image_1.name if matched_campus.image_1 else None,
-                    matched_campus.image_2.name if matched_campus.image_2 else None,
-                    matched_campus.image_3.name if matched_campus.image_3 else None,
-                ],
-            })
-    elif not has_specific_filter:
-        for obj in Campus.objects.all():
-            if not obj.geom:
-                continue
-            name_norm = _normalize(obj.name)
-            score = match_entity(target_phrase, target_words, name_norm) if target_phrase else 0
-            if score > 0:
-                c = obj.geom.centroid
+    if not suppress_outdoor:
+        if matched_campus and not has_specific_filter:
+            if matched_campus.geom:
+                c = matched_campus.geom.centroid
                 results.append({
                     "type": "campus", "label": "Khuôn viên", "icon": "🏫",
-                    "id": obj.pk, "name": obj.name, "campus": obj.name,
-                    "lat": c.y, "lng": c.x, "_score": score,
+                    "id": matched_campus.pk, "name": matched_campus.name, "campus": matched_campus.name,
+                    "lat": c.y, "lng": c.x, "_score": 1500,
                     "images": [
-                        obj.image_1.name if obj.image_1 else None,
-                        obj.image_2.name if obj.image_2 else None,
-                        obj.image_3.name if obj.image_3 else None,
+                        matched_campus.image_1.name if matched_campus.image_1 else None,
+                        matched_campus.image_2.name if matched_campus.image_2 else None,
+                        matched_campus.image_3.name if matched_campus.image_3 else None,
                     ],
                 })
+        elif not has_specific_filter:
+            campuses_to_show = [active_campus] if active_campus else Campus.objects.all()
+            for obj in campuses_to_show:
+                if not obj.geom:
+                    continue
+                name_norm = _normalize(obj.name)
+                score = match_entity(target_phrase, target_words, name_norm) if target_phrase else 0
+                if score > 0 or (active_campus and obj == active_campus):
+                    c = obj.geom.centroid
+                    results.append({
+                        "type": "campus", "label": "Khuôn viên", "icon": "🏫",
+                        "id": obj.pk, "name": obj.name, "campus": obj.name,
+                        "lat": c.y, "lng": c.x, "_score": score or 1200,
+                        "images": [
+                            obj.image_1.name if obj.image_1 else None,
+                            obj.image_2.name if obj.image_2 else None,
+                            obj.image_3.name if obj.image_3 else None,
+                        ],
+                    })
+
+    # ════════════════════════════════════════════════════
+    # 8. THỜI KHÓA BIỂU / LỚP HỌC (SCHEDULE)
+    # ════════════════════════════════════════════════════
+    # Với lịch học / thời khóa biểu: Tìm kiếm liên cơ sở (cross-campus) để sinh viên / giảng viên
+    # thấy trọn vẹn toàn bộ lịch học trong tuần (cả 2 cơ sở và online), không bị mất lịch do chọn cơ sở trên map
+    if matched_campus:
+        sched_campus_pk = matched_campus.pk
+    elif is_schedule_query:
+        sched_campus_pk = None
+    else:
+        sched_campus_pk = active_campus.pk if active_campus else None
+
+    sched_matches = _sched.search_entries(q, campus_id=sched_campus_pk, limit=20, session=detected_session, day=detected_day)
+    for sm in sched_matches:
+        if detected_session == "sang" and sm.get("start_period", 1) > 6:
+            continue
+        elif detected_session == "chieu" and sm.get("start_period", 1) < 7:
+            continue
+
+        loc = sm.get("location", {})
+        status = loc.get("status", "unmapped")
+        warning = loc.get("warning", "")
+        if sm.get("is_online"):
+            status = "online"
+            warning = "Lớp học trực tuyến — Sinh viên vui lòng kiểm tra lớp học trên Microsoft Teams / LMS (không có phòng vật lý trên bản đồ)."
+
+        first_room = loc.get("rooms", [None])[0] if loc.get("rooms") else None
+        is_teach = is_lecturer_query and bool(sm.get("lecturer"))
+        sched_label = "Lịch dạy" if is_teach else "Lịch học"
+        sched_icon = "👨‍🏫" if is_teach else "📖"
+        if is_teach:
+            item_name = f"{sm['lecturer']}: {sm['course_name']}"
+        else:
+            item_name = f"{sm['class_code']}: {sm['course_name']}" if sm.get("class_code") else sm["course_name"]
+
+        score = 2400 if sm.get("running") else 1700
+        if is_schedule_query:
+            score += 1500
+        if is_teach:
+            score += 200
+        # Nếu lớp học thuộc đúng cơ sở người dùng đang chọn trên map, ưu tiên đẩy lên trước
+        if active_campus and sm.get("campus_pk") == active_campus.pk:
+            score += 300
+
+        class_campus = None
+        if sm.get("campus_pk"):
+            class_campus = Campus.objects.filter(pk=sm["campus_pk"]).first()
+        elif active_campus:
+            class_campus = active_campus
+
+        campus_centroid = class_campus.geom.centroid if (class_campus and class_campus.geom) else None
+        def_lat = first_room["lat"] if first_room else (campus_centroid.y if campus_centroid else None)
+        def_lng = first_room["lng"] if first_room else (campus_centroid.x if campus_centroid else None)
+        results.append({
+            "type": "schedule", "label": sched_label, "icon": sched_icon,
+            "id": sm["id"],
+            "name": item_name,
+            "class_code": sm.get("class_code", ""),
+            "course_name": sm.get("course_name", ""),
+            "course_code": sm.get("course_code", ""),
+            "lecturer": sm.get("lecturer", ""),
+            "periods": sm.get("periods", ""),
+            "time_range": sm.get("time_range", ""),
+            "day_label": sm.get("day_label", ""),
+            "room_code": sm.get("room_code", ""),
+            "is_online": sm.get("is_online", False),
+            "location_status": status,
+            "warning": warning,
+            "running": sm.get("running", False),
+            "campus": sm.get("campus_name", ""),
+            "campus_pk": sm.get("campus_pk"),
+            "building_id": first_room["building_id"] if first_room else None,
+            "building_name": first_room["building_name"] if first_room else None,
+            "floor_id": first_room["floor_id"] if first_room else None,
+            "floor_name": first_room["floor_name"] if first_room else None,
+            "room_id": first_room["room_id"] if first_room else None,
+            "lat": def_lat,
+            "lng": def_lng,
+            "_score": score,
+        })
 
     # ── Sắp xếp theo điểm relevance giảm dần, sau đó theo tên A-Z ──
     results.sort(key=lambda x: (-x.get("_score", 0), x.get("name", "")))
@@ -826,13 +1547,14 @@ def map_search(request):
     # Giới hạn tối đa 25 kết quả tốt nhất
     results = results[:25]
 
-    # Loại bỏ thuộc tính tạm _score trước khi trả về
     for r in results:
         r.pop("_score", None)
 
     # ── Gợi ý lọc ──
     hints = []
-    if matched_campus:
+    if active_campus and not matched_campus:
+        hints.append(f"Cơ sở: {active_campus.name}")
+    elif matched_campus:
         hints.append(f"Cơ sở: {matched_campus.name}")
     if matched_building:
         hints.append(f"Tòa nhà: {matched_building.name}")
@@ -840,16 +1562,78 @@ def map_search(request):
         hints.append(f"Loại phòng: {ROOM_TYPE_LABELS.get(detected_room_type, detected_room_type)}")
     if detected_level is not None:
         hints.append(f"Tầng {detected_level}")
+    if is_free_room_query and free_rooms_group:
+        extra_desc = ""
+        if is_cool_query:
+            extra_desc = " · Thoáng mát"
+        elif is_hot_room_query:
+            extra_desc = " · Nhiệt độ cao"
+        elif is_bright_query:
+            extra_desc = " · Đủ sáng"
+        type_prefix = "Phòng học trống" if target_room_type == 'classroom' else ("Phòng thực hành trống" if target_room_type == 'lab' else "Phòng trống")
+        hints.append(f"{type_prefix}{extra_desc} ({free_rooms_group['session_label']} - {free_rooms_group['day_label']})")
+    elif is_ideal_study_query:
+        hints.append("Phòng học thoáng mát & Đủ sáng tự nhiên")
+    elif is_cool_query:
+        if target_hour_label:
+            hints.append(f"Dự báo vi khí hậu thoáng mát lúc {target_hour_label}")
+        else:
+            hints.append("Không gian thoáng mát & Vi khí hậu tốt")
+    elif is_hot_room_query:
+        room_title = "Phòng học" if (detected_room_type == 'classroom' or any(k in q_norm for k in ['phong hoc', 'lop hoc', 'giang duong'])) else (
+            "Phòng thực hành" if (detected_room_type == 'lab' or any(k in q_norm for k in ['thuc hanh', 'lab'])) else (
+                "Văn phòng" if (detected_room_type == 'office' or any(k in q_norm for k in ['van phong', 'phong lam viec'])) else "Phòng"
+            )
+        )
+        if target_hour_label:
+            hints.append(f"{room_title} nhiệt độ cao lúc {target_hour_label} (Cần điều hòa / quạt)")
+        else:
+            hints.append(f"{room_title} nhiệt độ cao (Cần điều hòa / quạt)")
+    if is_shade_query:
+        if near_name:
+            hints.append(f"Bóng mát gần {near_name} (Bán kính {int(detected_radius)}m)")
+        else:
+            hints.append(f"Hành lang bóng mát (Bán kính {int(detected_radius)}m)")
+    if is_tree_care_query:
+        hints.append("Cây xanh cần chăm sóc / Cắt tỉa")
+    if is_heat_island_query:
+        hints.append("Vị trí hấp thụ nhiệt cao / Nắng nóng")
+    if is_bright_query and not is_ideal_study_query:
+        hints.append("Phòng học đủ ánh sáng tự nhiên")
+    if is_thirsty_query:
+        hints.append("Mảng xanh cần tưới / Nguy cơ khô hạn")
+    if is_high_green_query:
+        hints.append("Mật độ phủ xanh cao (Nhiều bóng mát)")
+    elif is_low_green_query:
+        hints.append("Mật độ phủ xanh thấp (Cần trồng thêm cây)")
+    elif is_general_green_density_query:
+        hints.append("Phân loại mật độ phủ xanh toàn cơ sở")
     if detected_green_type:
         hints.append(f"Mảng xanh: {GREEN_LABELS.get(detected_green_type, detected_green_type)}")
-    if is_parking_query:
+    if is_parking_query and not is_heat_island_query:
         hints.append("Bãi xe")
-    if is_tree_query:
+    if is_tree_query and not is_tree_care_query:
         hints.append("Cây xanh")
+    if sched_matches:
+        if is_lecturer_query:
+            first_l = next((sm.get("lecturer") for sm in sched_matches if sm.get("lecturer")), "")
+            l_info = f": {first_l}" if first_l else ""
+            d_info = f" · {sched_matches[0].get('day_label')}" if detected_day else ""
+            hints.append(f"👨‍🏫 Lịch dạy{l_info}{d_info} ({len(sched_matches)} buổi)")
+        elif is_schedule_query:
+            hints.append(f"TKB liên cơ sở ({len(sched_matches)} lớp)")
+        else:
+            hints.append(f"TKB ({len(sched_matches)} lớp)")
+    elif is_lecturer_query:
+        hints.append("👨‍🏫 Lịch dạy: Không tìm thấy lịch dạy phù hợp")
 
     hint_str = " · ".join(hints) if hints else ""
-    return JsonResponse({"results": results, "hint": hint_str})
-
+    resp_data = {"results": results, "hint": hint_str}
+    if free_rooms_group:
+        resp_data["free_rooms_group"] = free_rooms_group
+    if highlight_polygons:
+        resp_data["highlight_polygons"] = highlight_polygons
+    return JsonResponse(resp_data)
 
 
 
@@ -973,6 +1757,256 @@ def green_space_stats(request):
     })
 
 
+@require_GET
+def green_accessibility(request):
+    """Analyze each building's nearest green polygon, including floor elevation."""
+    campus_id = request.GET.get("campus_id")
+    if not campus_id:
+        return JsonResponse({"error": "Chọn một cơ sở để phân tích."}, status=400)
+
+    campus = get_object_or_404(Campus, pk=campus_id)
+    try:
+        floor_height = float(request.GET.get("floor_height_m", "3.5"))
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Chiều cao tầng phải là một số hợp lệ."}, status=400)
+    if not 2 <= floor_height <= 6:
+        return JsonResponse({"error": "Chiều cao tầng ước tính phải từ 2 đến 6 mét."}, status=400)
+
+    building_id = request.GET.get("building_id", "")
+    floor_id = request.GET.get("floor_id", "")
+    room_id = request.GET.get("room_id", "")
+    selected_floor = None
+    selected_room = None
+
+    if room_id:
+        selected_room = get_object_or_404(
+            Room.objects.select_related("floor__building__campus"),
+            pk=room_id,
+            floor__building__campus=campus,
+        )
+        selected_floor = selected_room.floor
+        building = selected_floor.building
+        origins = [(selected_room.geom, selected_room.name, selected_floor.level, building)]
+        scope = "room"
+    elif floor_id:
+        selected_floor = get_object_or_404(
+            Floor.objects.select_related("building__campus"),
+            pk=floor_id,
+            building__campus=campus,
+        )
+        building = selected_floor.building
+        origins = [(selected_floor.geom.centroid, selected_floor.name, selected_floor.level, building)]
+        scope = "floor"
+    elif building_id:
+        building = get_object_or_404(Building.objects.select_related("campus"), pk=building_id, campus=campus)
+        origins = [(building.geom.centroid, building.name, 0, building)]
+        scope = "building"
+    else:
+        # For a campus-wide comparison, consistently use each building's footprint
+        # center at level 0. Floor and room queries can be run separately above.
+        origins = [
+            (b.geom.centroid, b.name, 0, b)
+            for b in Building.objects.filter(campus=campus).order_by("name")
+        ]
+        scope = "campus"
+
+    greens = list(GreenArea.objects.filter(campus=campus).only("pk", "name", "type", "geom").order_by("name"))
+    has_trees = Tree.objects.filter(campus=campus).exists()
+    results = []
+    for origin, origin_name, level, building in origins:
+        origin_metric = origin.clone()
+        if origin_metric.srid != 4326:
+            origin_metric.transform(4326)
+        origin_metric.transform(32648)
+
+        nearest = None
+        nearest_tree = None
+        if greens:
+            nearest = (
+                GreenArea.objects.filter(campus=campus)
+                .annotate(
+                    distance_m=Distance(
+                        Transform("geom", 32648),
+                        Value(origin_metric, output_field=PointField(srid=32648)),
+                    ),
+                    closest_metric=ClosestPoint(
+                        Transform("geom", 32648),
+                        Value(origin_metric, output_field=PointField(srid=32648)),
+                    ),
+                )
+                .order_by("distance_m", "pk")
+                .first()
+            )
+        if has_trees:
+            nearest_tree = (
+                Tree.objects.filter(campus=campus)
+                .annotate(
+                    distance_m=Distance(
+                        Transform("geom", 32648),
+                        Value(origin_metric, output_field=PointField(srid=32648)),
+                    ),
+                )
+                .order_by("distance_m", "pk")
+                .first()
+            )
+
+        vertical = max(0, level) * floor_height
+        result = {
+            "building_id": building.pk,
+            "building_name": building.name,
+            "source_name": origin_name,
+            "floor_level": level,
+            "source_coordinates": [origin.y, origin.x],
+            "vertical_distance_m": round(vertical, 2),
+        }
+        if nearest is None:
+            result["nearest_green"] = None
+        else:
+            horizontal = float(nearest.distance_m.m)
+            closest = nearest.closest_metric
+            closest.transform(4326)
+            result["nearest_green"] = {
+                "id": nearest.pk,
+                "name": nearest.name,
+                "type": nearest.type,
+                "horizontal_distance_m": round(horizontal, 2),
+                "straight_line_3d_m": round((horizontal ** 2 + vertical ** 2) ** 0.5, 2),
+                "coordinates": [closest.y, closest.x],
+            }
+        if nearest_tree is None:
+            result["nearest_tree"] = None
+        else:
+            tree_horizontal = float(nearest_tree.distance_m.m)
+            result["nearest_tree"] = {
+                "id": nearest_tree.pk,
+                "species": nearest_tree.species,
+                "health_status": nearest_tree.health_status,
+                "horizontal_distance_m": round(tree_horizontal, 2),
+                "straight_line_3d_m": round((tree_horizontal ** 2 + vertical ** 2) ** 0.5, 2),
+                "coordinates": [nearest_tree.geom.y, nearest_tree.geom.x],
+            }
+        results.append(result)
+
+    return JsonResponse({
+        "campus": {"id": campus.pk, "name": campus.name},
+        "scope": scope,
+        "floor_height_m": floor_height,
+        "results": results,
+        "method_note": (
+            "Khoảng cách ngang đến mảng xanh được đo từ tâm hình học tòa nhà/tầng hoặc điểm phòng đến ranh vùng; "
+            "khoảng cách đến cây được đo tới vị trí gốc cây. Cả hai dùng phép chiếu mét EPSG:32648. "
+            "Chiều cao tầng dùng mức ước tính do người dùng chọn; khoảng cách 3D là đường thẳng hình học, "
+            "không phải chiều dài lối đi hay thời gian di chuyển. Cây gần nhất không đồng nghĩa có ghế ngồi hoặc bóng mát."
+        ),
+    })
+
+
 def not_found_view(request, exception=None):
     return render(request, "404.html", status=404)
 
+
+
+# ─────────────────────────────────────────────────────────────────
+# CỤM 1 — API DỮ LIỆU MÔI TRƯỜNG (IoT Simulator)
+# ─────────────────────────────────────────────────────────────────
+
+from django.db import IntegrityError as _IntegrityError
+from django.views.decorators.http import require_POST as _require_POST
+
+from . import environment as _env
+
+
+@require_GET
+def environment_api(request):
+    """
+    GET /map/api/moi-truong/?kind=room|green_area|campus&id=<pk>
+    Trả về chỉ số mới nhất + tối đa 5 bản ghi gần nhất. Không bao giờ trả null.
+    """
+    kind = request.GET.get("kind", "")
+    if kind not in _env.TARGET_FIELD:
+        return JsonResponse({"detail": "kind phải là room, green_area hoặc campus."}, status=400)
+    try:
+        pk = int(request.GET.get("id", ""))
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "id không hợp lệ."}, status=400)
+    model = {"room": Room, "green_area": GreenArea, "campus": Campus}[kind]
+    if not model.objects.filter(pk=pk).exists():
+        return JsonResponse({"detail": "Đối tượng không tồn tại hoặc đã bị xóa."}, status=404)
+    return JsonResponse(_env.get_environment(kind, pk))
+
+
+@_require_POST
+def environment_tick(request):
+    """
+    POST /map/api/moi-truong/tick/
+    Sinh bản ghi mới cho toàn bộ đối tượng + dọn cửa sổ 5 bản ghi.
+    Có chống spam (>= 55s giữa 2 lần). Nhân viên quản trị có thể thêm force=1 để demo.
+    """
+    force = request.POST.get("force") == "1" and request.user.is_authenticated and can_access_portal(request.user)
+    result = None
+    for _attempt in range(2):  # thử lại 1 lần nếu đối tượng bị xóa đúng lúc đang sinh
+        try:
+            result = _env.run_tick(force=force)
+            break
+        except _IntegrityError:
+            continue
+    if result is None:
+        return JsonResponse({"detail": "Dữ liệu đang thay đổi, vui lòng thử lại."}, status=409)
+    return JsonResponse(result)
+
+
+# ─────────────────────────────────────────────────────────────────
+# CỤM 3 & 4: API THỜI KHÓA BIỂU & ĐỒNG BỘ WEBGIS
+# ─────────────────────────────────────────────────────────────────
+
+@require_GET
+def room_schedule_api(request):
+    """
+    GET /map/api/tkb/phong/?room_id=<pk>&day=<optional>&time=<optional>
+    Trả về trạng thái thời khóa biểu trực tiếp của phòng:
+    - Đang có lớp học (kèm tên lớp, môn, giảng viên, tiết)
+    - Phòng trống (không có lịch học tại thời điểm này)
+    - Chưa có dữ liệu TKB / Phòng không có lịch
+    Luôn trả về đầy đủ, không bao giờ null (đáp ứng Cụm 4 Tình huống 1).
+    """
+    try:
+        room_id = int(request.GET.get("room_id", ""))
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "room_id không hợp lệ."}, status=400)
+
+    room = Room.objects.select_related("floor__building__campus").filter(pk=room_id).first()
+    if not room:
+        return JsonResponse({"detail": "Phòng không tồn tại hoặc đã bị xóa."}, status=404)
+
+    day = request.GET.get("day")
+    time_str = request.GET.get("time")
+    status_data = _sched.get_room_status(room, day=day, time_str=time_str)
+    return JsonResponse(status_data)
+
+
+@require_GET
+def occupied_rooms_api(request):
+    """
+    GET /map/api/tkb/phong-dang-hoc/?campus_id=<pk>&day=<optional>&time=<optional>
+    Trả về danh sách {room_id: course_name} đang có tiết học tại thời điểm hiện tại.
+    Phục vụ đồng bộ trực quan màu sắc phòng trên bản đồ Leaflet.
+    """
+    campus_id = request.GET.get("campus_id")
+    cid = None
+    if campus_id:
+        try:
+            cid = int(campus_id)
+        except (TypeError, ValueError):
+            pass
+    day = request.GET.get("day")
+    time_str = request.GET.get("time")
+    occupied_map, ctx = _sched.occupied_room_ids(campus_id=cid, day=day, time_str=time_str)
+    return JsonResponse({
+        "occupied": occupied_map,
+        "when": {
+            "date": f"{ctx[0]:%d/%m/%Y}",
+            "day": ctx[1],
+            "day_label": _sched.DAY_LABELS.get(ctx[1], ""),
+            "time": _sched.fmt_min(ctx[2]),
+        },
+    })

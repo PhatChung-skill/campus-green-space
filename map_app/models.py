@@ -143,6 +143,66 @@ class Tree(models.Model):
         return f"Cây {self.species} - ID: {self.tree_id}"
 
 
+# ==========================================
+# NHÓM 2B: DỮ LIỆU MÔI TRƯỜNG ĐỘNG (IoT SIMULATOR)
+# ==========================================
+
+class EnvironmentLog(models.Model):
+    """
+    Bản ghi chỉ số môi trường của MỘT đối tượng không gian (Room / GreenArea / Campus).
+    Mỗi bản ghi chỉ trỏ tới đúng 1 đối tượng (ràng buộc CheckConstraint bên dưới).
+    Chỉ giữ tối đa ENV_LOG_WINDOW bản ghi mới nhất cho mỗi đối tượng (cửa sổ trượt),
+    việc dọn dẹp thực hiện trong map_app/environment.py.
+    Xóa đối tượng không gian => log của nó tự xóa (log là dữ liệu tạm, không cần giữ).
+    """
+    campus = models.ForeignKey(Campus, on_delete=models.CASCADE, null=True, blank=True, related_name="env_logs")
+    green_area = models.ForeignKey(GreenArea, on_delete=models.CASCADE, null=True, blank=True, related_name="env_logs")
+    room = models.ForeignKey(Room, on_delete=models.CASCADE, null=True, blank=True, related_name="env_logs")
+    temperature = models.FloatField(verbose_name="Nhiệt độ (°C)")
+    humidity = models.FloatField(verbose_name="Độ ẩm (%)")
+    light_intensity = models.FloatField(verbose_name="Cường độ ánh sáng (Lux)")
+    recorded_at = models.DateTimeField(db_index=True, verbose_name="Thời điểm ghi")
+
+    class Meta:
+        ordering = ("-recorded_at", "-id")
+        verbose_name = "Nhật ký môi trường"
+        verbose_name_plural = "Nhật ký môi trường"
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(room__isnull=False, green_area__isnull=True, campus__isnull=True)
+                    | models.Q(room__isnull=True, green_area__isnull=False, campus__isnull=True)
+                    | models.Q(room__isnull=True, green_area__isnull=True, campus__isnull=False)
+                ),
+                name="env_log_exactly_one_target",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(humidity__gte=0, humidity__lte=100),
+                name="env_log_humidity_0_100",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(light_intensity__gte=0),
+                name="env_log_light_non_negative",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["room", "-recorded_at"], name="envlog_room_time_idx"),
+            models.Index(fields=["green_area", "-recorded_at"], name="envlog_green_time_idx"),
+            models.Index(fields=["campus", "-recorded_at"], name="envlog_campus_time_idx"),
+        ]
+
+    @property
+    def target_kind(self):
+        if self.room_id:
+            return "room"
+        if self.green_area_id:
+            return "green_area"
+        return "campus"
+
+    def __str__(self):
+        return f"{self.target_kind} · {self.temperature:.1f}°C · {self.recorded_at:%H:%M:%S}"
+
+
 
 # ==========================================
 # NHÓM 3: NGƯỜI DÙNG & VAI TRÒ
@@ -201,6 +261,10 @@ class Role(models.Model):
     can_delete_tree = models.BooleanField(default=False, verbose_name="Xóa cây xanh")
 
     can_manage_feedback = models.BooleanField(default=False, verbose_name="Quản lý góp ý / báo lỗi")
+
+    can_view_schedule = models.BooleanField(default=False, verbose_name="Xem thời khóa biểu đã nhập")
+    can_import_schedule = models.BooleanField(default=False, verbose_name="Nhập thời khóa biểu từ Excel")
+    can_delete_schedule = models.BooleanField(default=False, verbose_name="Xóa đợt nhập thời khóa biểu")
 
     class Meta:
         verbose_name = "Vai trò"
@@ -438,3 +502,98 @@ class FeedbackReaction(models.Model):
         ordering = ("created_at", "pk")
         verbose_name = "Cảm xúc tin nhắn góp ý"
         verbose_name_plural = "Cảm xúc tin nhắn góp ý"
+
+
+# ==========================================
+# NHÓM 4: THỜI KHÓA BIỂU (IMPORT TỪ EXCEL)
+# ==========================================
+# THIẾT KẾ CHỐNG XUNG ĐỘT DỮ LIỆU:
+#  - ClassSchedule KHÔNG có khóa ngoại tới Room. Lịch học chỉ giữ chuỗi `room_code` độc lập
+#    (+ `room_keys` đã chuẩn hóa). Việc "phòng này nằm ở đâu trên bản đồ" được tra cứu
+#    động lúc truy vấn (environment: schedule.py -> build_room_index).
+#    => Thêm / sửa / xóa Room không bao giờ làm mất hay lỗi lịch học; vẽ lại phòng là tự khớp lại.
+#  - ScheduleImport.campus dùng SET_NULL + lưu `campus_name` (ảnh chụp tên) nên xóa cơ sở
+#    cũng không làm mất lịch.
+#  - Xóa một đợt nhập (ScheduleImport) mới xóa các dòng lịch của chính đợt đó (CASCADE có chủ đích).
+
+class ScheduleImport(models.Model):
+    campus = models.ForeignKey(Campus, on_delete=models.SET_NULL, null=True, blank=True, related_name="schedule_imports", verbose_name="Cơ sở")
+    campus_name = models.CharField(max_length=255, blank=True, verbose_name="Tên cơ sở (lưu lại)")
+    semester_label = models.CharField(max_length=255, blank=True, verbose_name="Học kỳ / Năm học")
+    source_filename = models.CharField(max_length=255, verbose_name="Tên file")
+    sheet_name = models.CharField(max_length=100, verbose_name="Sheet")
+    imported_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="schedule_imports", verbose_name="Người nhập")
+    imported_by_name = models.CharField(max_length=150, blank=True, verbose_name="Tên người nhập")
+    imported_at = models.DateTimeField(auto_now_add=True, verbose_name="Nhập lúc")
+    row_count = models.PositiveIntegerField(default=0, verbose_name="Số dòng lịch")
+    skipped_count = models.PositiveIntegerField(default=0, verbose_name="Số dòng bỏ qua")
+
+    class Meta:
+        ordering = ("-imported_at", "-id")
+        verbose_name = "Đợt nhập thời khóa biểu"
+        verbose_name_plural = "Các đợt nhập thời khóa biểu"
+
+    def __str__(self):
+        return f"{self.source_filename} · {self.sheet_name} · {self.imported_at:%d/%m/%Y %H:%M}"
+
+
+class ClassSchedule(models.Model):
+    batch = models.ForeignKey(ScheduleImport, on_delete=models.CASCADE, related_name="entries", verbose_name="Đợt nhập")
+    class_code = models.CharField(max_length=255, blank=True, verbose_name="Lớp")
+    course_code = models.CharField(max_length=50, blank=True, verbose_name="Mã môn học")
+    course_name = models.CharField(max_length=255, verbose_name="Môn học")
+    lecturer = models.CharField(max_length=255, blank=True, verbose_name="Giảng viên")
+    day_of_week = models.PositiveSmallIntegerField(verbose_name="Thứ (2=Thứ hai … 8=Chủ nhật)")
+    start_period = models.PositiveSmallIntegerField(verbose_name="Tiết bắt đầu")
+    end_period = models.PositiveSmallIntegerField(verbose_name="Tiết kết thúc")
+    room_code = models.CharField(max_length=100, blank=True, verbose_name="Mã phòng (gốc từ Excel)")
+    room_keys = models.JSONField(default=list, blank=True, verbose_name="Mã phòng chuẩn hóa")
+    is_online = models.BooleanField(default=False, verbose_name="Học trực tuyến")
+    start_date = models.DateField(verbose_name="Từ ngày")
+    end_date = models.DateField(verbose_name="Đến ngày")
+    note = models.CharField(max_length=255, blank=True, verbose_name="Ghi chú")
+    search_text = models.TextField(blank=True, editable=False)
+
+    class Meta:
+        ordering = ("day_of_week", "start_period", "class_code")
+        verbose_name = "Lịch học"
+        verbose_name_plural = "Lịch học"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(day_of_week__gte=2, day_of_week__lte=8), name="sched_day_2_8"),
+            models.CheckConstraint(condition=models.Q(start_period__gte=1, end_period__lte=12, end_period__gte=models.F("start_period")), name="sched_period_valid"),
+            models.CheckConstraint(condition=models.Q(end_date__gte=models.F("start_date")), name="sched_date_valid"),
+        ]
+        indexes = [
+            models.Index(fields=["day_of_week", "start_period"], name="sched_day_period_idx"),
+        ]
+
+    @property
+    def day_label(self):
+        return "Chủ nhật" if self.day_of_week == 8 else f"Thứ {self.day_of_week}"
+
+    @property
+    def periods_label(self):
+        return f"Tiết {self.start_period}–{self.end_period}"
+
+    def save(self, *args, **kwargs):
+        if not self.room_keys and self.room_code:
+            from .schedule import expand_room_codes
+            keys, online = expand_room_codes(self.room_code)
+            self.room_keys = keys
+            if online:
+                self.is_online = True
+
+        from .schedule import norm_text
+        keys_str = " ".join(self.room_keys or [])
+        self.search_text = norm_text(" ".join([
+            self.class_code or "",
+            self.course_code or "",
+            self.course_name or "",
+            self.lecturer or "",
+            self.room_code or "",
+            keys_str,
+        ]))
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.class_code} · {self.course_name} · {self.day_label} {self.periods_label} · {self.room_code or '—'}"
