@@ -65,6 +65,10 @@ def expand_room_codes(raw):
             online = True
             continue
         found = [key]
+        # Hỗ trợ mã phòng máy 'PM.A202' / 'PM-A202' khớp về 'A202' trên bản đồ
+        pm_match = re.match(r"^PM[\.\-_]?([A-Z]+\d[\w\.]*)$", key)
+        if pm_match and pm_match.group(1) not in found:
+            found.append(pm_match.group(1))
         m = re.match(r"^([A-Z]*)(\d+)-(\d+)$", key)
         if m:
             prefix, first, last = m.groups()
@@ -156,6 +160,18 @@ MSG_ONLINE = "Lớp học trực tuyến — không có phòng học vật lý t
 MSG_NO_ROOM = "Thời khóa biểu chưa ghi phòng học cho lớp này."
 
 
+def _entry_expanded_keys(entry):
+    """Trả về tập room_keys kèm biến thể bỏ tiền tố PM. (VD: 'PM.A202' -> 'A202') cho dữ liệu đã nhập sẵn."""
+    out = []
+    for k in (entry.room_keys or []):
+        if k not in out:
+            out.append(k)
+        pm_m = re.match(r"^PM[\.\-_]?([A-Z]+\d[\w\.]*)$", k)
+        if pm_m and pm_m.group(1) not in out:
+            out.append(pm_m.group(1))
+    return out
+
+
 def locate_entry(entry, room_index):
     """
     Xác định trạng thái vị trí của 1 dòng lịch. Không bao giờ ném lỗi, không trả null.
@@ -163,16 +179,17 @@ def locate_entry(entry, room_index):
       Bước 1: Tìm phòng theo đúng cơ sở chỉ định của đợt nhập (entry.batch.campus_id).
       Bước 2: Nếu không thấy, tự động quét fallback liên cơ sở trên các cơ sở còn lại (hỗ trợ file TKB hỗn hợp).
     """
-    if entry.is_online and not entry.room_keys:
+    eff_keys = _entry_expanded_keys(entry)
+    if entry.is_online and not eff_keys:
         return {"status": "online", "rooms": [], "warning": MSG_ONLINE}
-    if not entry.room_keys:
+    if not eff_keys:
         return {"status": "no_room", "rooms": [], "warning": MSG_NO_ROOM}
     campus_id = entry.batch.campus_id
     idx = room_index.get(campus_id, {})
     rooms, seen = [], set()
 
     # Bước 1: Ưu tiên tìm trong cơ sở được gán của batch
-    for k in entry.room_keys:
+    for k in eff_keys:
         for r in idx.get(k, []):
             if r.pk not in seen:
                 seen.add(r.pk)
@@ -183,7 +200,7 @@ def locate_entry(entry, room_index):
         for other_cid, other_idx in room_index.items():
             if other_cid == campus_id:
                 continue
-            for k in entry.room_keys:
+            for k in eff_keys:
                 for r in other_idx.get(k, []):
                     if r.pk not in seen:
                         seen.add(r.pk)
@@ -318,6 +335,8 @@ def search_entries(q, campus_id=None, limit=12, session=None, day=None, now=None
     if session is None:
         if re.search(r'\b(?:buoi\s+)?sang\b', q_n):
             session = "sang"
+        elif re.search(r'\b(?:buoi\s+|giua\s+|nghi\s+)?trua\b', q_n):
+            session = "trua"
         elif re.search(r'\b(?:buoi\s+)?chieu\b', q_n):
             session = "chieu"
         elif re.search(r'\b(?:buoi\s+)?toi\b', q_n):
@@ -332,11 +351,13 @@ def search_entries(q, campus_id=None, limit=12, session=None, day=None, now=None
     cleaned_q = re.sub(r'\b(?:thay\s+giao|co\s+giao|thac\s+si|tien\s+si|pho\s+giao\s+su|giao\s+su|cu\s+nhan|ky\s+su)\b', ' ', cleaned_q)
     cleaned_q = re.sub(r'\b(?:thu\s*[2-7]|t[2-7]|thu\s+(?:hai|ba|tu|bon|nam|sau|bay))\b', ' ', cleaned_q)
     cleaned_q = re.sub(r'\b(?:chu\s*nhat|cn|hom\s*nay|ngay\s*mai)\b', ' ', cleaned_q)
-    cleaned_q = re.sub(r'\b(?:buoi\s+)?(?:sang|chieu|toi)\b', ' ', cleaned_q)
+    cleaned_q = re.sub(r'\b(?:buoi\s+|giua\s+|nghi\s+)?(?:sang|trua|chieu|toi)\b', ' ', cleaned_q)
+    cleaned_q = re.sub(r'\b(?:tiet\s*\d{1,2}(?:\s*(?:[,;/+&]|[-–]|den|toi|va|\s)\s*\d{1,2})*)\b', ' ', cleaned_q)
+    cleaned_q = re.sub(r'\b(?:phong\s+)?(?:co\s+)?(?:thoang\s+mat|mat\s+me|oi\s+buc|bi\s+nong|mat\s+khong|nong\s+khong|thoang\s+khong)(?:\s+khong)?\b', ' ', cleaned_q)
     cleaned_q = re.sub(r'\b(?:cua|tai|vao|cho|xem|tim)\b', ' ', cleaned_q)
 
     INTENT_WORDS = {
-        'lich', 'hoc', 'day', 'buoi', 'sang', 'chieu', 'toi', 'lop', 'mon', 'tkb',
+        'lich', 'hoc', 'day', 'buoi', 'sang', 'trua', 'chieu', 'toi', 'lop', 'mon', 'tkb',
         'thoi', 'khoa', 'bieu', 'tiet', 'gio', 'ca', 'ngay', 'hom', 'nay', 'thu',
         'co', 'so', 'phong', 't2', 't3', 't4', 't5', 't6', 't7', 'cn',
         'thay', 'gv', 'ths', 'ts', 'pgs', 'gs', 'ks', 'cua', 'tai', 'vao', 'o'
@@ -360,17 +381,33 @@ def search_entries(q, campus_id=None, limit=12, session=None, day=None, now=None
         qs = qs.filter(batch__campus_id=campus_id)
 
     for t in search_tokens:
-        m = re.match(r"^(\d+)?(?:_?dh_?|_?đh_?|_?cd_?)?([a-z]+)(\d*)$", t)
+        m_cohort = re.match(r"^k(\d{2})$", t)
+        if m_cohort:
+            c_yr = re.escape(m_cohort.group(1))
+            qs = qs.filter(search_text__iregex=r"(^|[^a-z0-9])k?" + c_yr + r"_*(dh|cd)_")
+            continue
+
+        m = re.match(r"^(?:k)?(\d+)?(?:_?(?:dh|cd))?_?([a-z]+)_?(\d*)(?:_?([a-z]))?$", t)
         if m and (m.group(1) or m.group(3)):
-            y, major, sec = m.groups()
-            q_cond = Q()
+            y, major, sec, sub = m.groups()
+            major_esc = re.escape(major)
+            sub_pat = (r"_*" + re.escape(sub)) if sub else r"(_*[a-z])?"
             if y:
-                q_cond &= (Q(search_text__icontains=f"{y}_") | Q(search_text__icontains=y))
-            if major:
-                q_cond &= Q(search_text__icontains=major)
-            if sec:
-                q_cond &= (Q(search_text__icontains=f"{major}{sec}") | Q(search_text__icontains=f"{major}_{sec}"))
-            qs = qs.filter(q_cond)
+                y_esc = re.escape(y)
+                if sec:
+                    sec_esc = re.escape(sec)
+                    # Ràng buộc chặt chẽ Khóa + Ngành + Nhóm lớp trong CÙNG 1 mã lớp
+                    # (VD: '15httt2' khớp '15_ĐH_HTTT2', '15_ĐH_HTTT2_A', '15_ĐH_HTTT1_B+ 15_ĐH_HTTT2_B',
+                    #  tuyệt đối KHÔNG khớp chéo '15' từ mã môn với '13_ĐH_HTTT2' hoặc '15_ĐH_HTTT1')
+                    pat = r"(^|[^a-z0-9])k?" + y_esc + r"_*(dh|cd)?_*" + major_esc + r"_*" + sec_esc + sub_pat + r"($|[^a-z0-9])"
+                else:
+                    pat = r"(^|[^a-z0-9])k?" + y_esc + r"_*(dh|cd)?_*" + major_esc + (
+                        (r"_*" + re.escape(sub)) if sub else r"[0-9]*(_*[a-z])?"
+                    ) + r"($|[^a-z0-9])"
+            else:
+                sec_esc = re.escape(sec)
+                pat = r"(^|[^a-z0-9])(k?[0-9]+_*(dh|cd)?_*)?" + major_esc + r"_*" + sec_esc + sub_pat + r"($|[^a-z0-9])"
+            qs = qs.filter(search_text__iregex=pat)
         else:
             if len(t) <= 4:
                 qs = qs.filter(search_text__iregex=r'(^|[\s\.\+\-_/,;])' + re.escape(t) + r'($|[\s\.\+\-_/,;])')
@@ -457,40 +494,35 @@ def find_free_rooms(campus_id=None, day=None, session=None, start_period=None, e
         elif isinstance(target_date, dt.date):
             date = target_date
 
+    def _fmt_p_span(sp, ep):
+        return f"Tiết {sp}" if sp == ep else f"Tiết {sp}-{ep}"
+
     # Xác định khoảng tiết học
     session_label = "Cả ngày"
-    if session in ("sang", "buoi sang"):
+    if start_period is not None and end_period is not None and start_period <= 6 and end_period >= 7 and not (start_period == 1 and end_period == 12) and session not in ("trua", "buoi trua", "nghi trua"):
+        session_label = f"Tiết {start_period} – {end_period}"
+    elif session in ("sang", "buoi sang"):
         start_period = start_period or 1
         end_period = end_period or 6
-        session_label = "Buổi Sáng (Tiết 1-6)"
+        session_label = "Buổi Sáng (Tiết 1-6)" if (start_period == 1 and end_period == 6) else f"Buổi Sáng ({_fmt_p_span(start_period, end_period)})"
+    elif session in ("trua", "buoi trua", "nghi trua"):
+        start_period = start_period or 6
+        end_period = end_period or 7
+        session_label = "Buổi Trưa (Tiết 6-7)" if (start_period == 6 and end_period == 7) else f"Buổi Trưa ({_fmt_p_span(start_period, end_period)})"
     elif session in ("chieu", "buoi chieu"):
         start_period = start_period or 7
         end_period = end_period or 12
-        session_label = "Buổi Chiều (Tiết 7-12)"
+        session_label = "Buổi Chiều (Tiết 7-12)" if (start_period == 7 and end_period == 12) else f"Buổi Chiều ({_fmt_p_span(start_period, end_period)})"
     elif session in ("toi", "buoi toi"):
         start_period = start_period or 13
         end_period = end_period or 15
-        session_label = "Buổi Tối (Tiết 13-15)"
+        session_label = "Buổi Tối (Tiết 13-15)" if (start_period == 13 and end_period == 15) else f"Buổi Tối ({_fmt_p_span(start_period, end_period)})"
     else:
         start_period = start_period or 1
         end_period = end_period or 12
-        session_label = f"Tiết {start_period} – {end_period}"
+        session_label = f"Tiết {start_period}" if start_period == end_period else f"Tiết {start_period} – {end_period}"
 
-    # Lấy các lịch học bị trùng trong khoảng thời gian này
-    sched_qs = ClassSchedule.objects.filter(
-        day_of_week=weekday,
-        start_date__lte=date,
-        end_date__gte=date,
-        start_period__lte=end_period,
-        end_period__gte=start_period,
-    ).select_related("batch")
-
-    occupied_keys = set()
-    for e in sched_qs:
-        for k in (e.room_keys or []):
-            occupied_keys.add(k)
-
-    # Lấy danh sách tất cả phòng học thực tế
+    # Lấy danh sách tất cả phòng học thực tế trước để kiểm tra độ phủ lịch theo từng cơ sở
     room_qs = Room.objects.select_related("floor__building__campus").order_by("floor__building__name", "floor__level", "name")
     if campus_id:
         room_qs = room_qs.filter(floor__building__campus_id=campus_id)
@@ -504,10 +536,59 @@ def find_free_rooms(campus_id=None, day=None, session=None, start_period=None, e
         else:
             room_qs = room_qs.filter(room_type=room_type)
 
+    candidate_rooms = list(room_qs)
+    campus_room_keys = {}
+    for r in candidate_rooms:
+        cid = r.floor.building.campus_id if (r.floor and r.floor.building) else None
+        campus_room_keys.setdefault(cid, set()).add(room_key(r.name))
+
+    # 1. Ưu tiên lấy lịch học đang trong thời hạn hiệu lực thực tế (start_date <= date <= end_date)
+    sched_qs = ClassSchedule.objects.filter(
+        day_of_week=weekday,
+        start_date__lte=date,
+        end_date__gte=date,
+        start_period__lte=end_period,
+        end_period__gte=start_period,
+    ).select_related("batch")
+
+    active_occupied_keys = set()
+    for e in sched_qs:
+        if e.is_online:
+            continue
+        for k in _entry_expanded_keys(e):
+            active_occupied_keys.add(k)
+
+    # 2. Dự phòng thông minh theo cơ sở: nếu TKB của cơ sở đó đã qua ngày kết thúc học phần
+    #    (0 phòng vật lý nào của cơ sở khớp trong tuần hiện tại), đối chiếu theo Thứ của TKB học kỳ đã nhập
+    using_semester_fallback = False
+    occupied_keys = set(active_occupied_keys)
+    if not target_date and campus_room_keys:
+        expired_campuses = [
+            cid for cid, c_keys in campus_room_keys.items()
+            if c_keys and not (active_occupied_keys & c_keys)
+        ]
+        if expired_campuses:
+            sem_qs = ClassSchedule.objects.filter(
+                day_of_week=weekday,
+                start_period__lte=end_period,
+                end_period__gte=start_period,
+            ).select_related("batch")
+            sem_keys = set()
+            for e in sem_qs:
+                if e.is_online:
+                    continue
+                for k in _entry_expanded_keys(e):
+                    sem_keys.add(k)
+            for cid in expired_campuses:
+                matched_sem = sem_keys & campus_room_keys[cid]
+                if matched_sem:
+                    occupied_keys.update(matched_sem)
+                    using_semester_fallback = True
+
     free_rooms_list = []
     buildings_dict = {}
 
-    for r in room_qs:
+    for r in candidate_rooms:
         k = room_key(r.name)
         if k in occupied_keys:
             continue
@@ -571,8 +652,166 @@ def find_free_rooms(campus_id=None, day=None, session=None, start_period=None, e
         "start_period": start_period,
         "end_period": end_period,
         "time_range": time_range_label(start_period, end_period),
+        "using_semester_fallback": using_semester_fallback,
         "total_free": len(free_rooms_list),
         "free_rooms": free_rooms_list,
         "buildings": buildings_tree,
     }
+
+
+def get_rooms_schedule_map(
+    campus_id=None, day=None, session=None, start_period=None, end_period=None,
+    target_hour=None, now=None
+):
+    """
+    Trả về bản đồ {room_id: [entry_dict, ...]} của các phòng đang có lịch học vào (Thứ, Buổi/Giờ/Tiết).
+    Dùng để gắn trạng thái 'Đang có lớp' / 'Trống lịch' khi người dùng tìm phòng nóng/mát kèm Thứ cụ thể
+    (VD: 'phòng học nóng vào lúc 3g00 chiều thứ 2', 'phòng học nóng vào buổi chiều thứ 4').
+    """
+    occ = find_occupied_classes_with_rooms(
+        campus_id=campus_id,
+        day=day,
+        session=session,
+        start_period=start_period,
+        end_period=end_period,
+        target_hour=target_hour,
+        now=now,
+    )
+    by_room = {}
+    for item in occ.get("items", []):
+        rid = item["room"].pk
+        by_room.setdefault(rid, []).append(item["entry_dict"])
+    return {
+        "day": occ["day"],
+        "day_label": occ["day_label"],
+        "using_semester_fallback": occ["using_semester_fallback"],
+        "by_room": by_room,
+    }
+
+
+def period_midpoint_hour(start_p, end_p=None):
+    """Tính giờ thực tế giữa ca học (dạng float, VD: tiết 7-9 -> 13.75 tức 13h45) phục vụ dự báo vi khí hậu."""
+    sp = max(1, min(12, int(start_p or 1)))
+    ep = max(sp, min(12, int(end_p or sp)))
+    mid_min = (period_start_min(sp) + period_end_min(ep)) / 2.0
+    return round(mid_min / 60.0, 2)
+
+
+def hour_to_period_range(target_hour):
+    """Ánh xạ một giờ cụ thể (VD: 13.5 cho 13h30) sang các tiết học diễn ra quanh giờ đó."""
+    if target_hour is None:
+        return None, None
+    m = float(target_hour) * 60.0
+    matched = [p for p in range(1, 13) if period_start_min(p) - 15 <= m <= period_end_min(p) + 15]
+    if matched:
+        return min(matched), max(matched)
+    if m < period_start_min(1):
+        return 1, 3
+    if period_end_min(6) < m < period_start_min(7):
+        return 6, 7
+    return 10, 12
+
+
+def find_occupied_classes_with_rooms(
+    campus_id=None, day=None, session=None, start_period=None, end_period=None,
+    target_hour=None, building_id=None, room_type=None, now=None
+):
+    """
+    Tìm các lớp ĐANG HỌC / CÓ LỊCH HỌC gắn với phòng vật lý trên bản đồ trong khung thời gian chỉ định.
+    Phục vụ truy vấn giao thoa Thời khóa biểu × Vi khí hậu (VD: 'lớp đang học ở phòng nóng',
+    'phòng có tiết chiều nay bị oi bức', 'lớp học cần bật điều hòa lúc 13h').
+    """
+    ctx = resolve_when(day=day, now=now)
+    date, weekday, minute = ctx
+
+    if start_period is None and end_period is None:
+        if target_hour is not None:
+            start_period, end_period = hour_to_period_range(target_hour)
+        elif session in ("sang", "buoi sang"):
+            start_period, end_period = 1, 6
+        elif session in ("trua", "buoi trua", "nghi trua"):
+            start_period, end_period = 6, 7
+        elif session in ("chieu", "buoi chieu"):
+            start_period, end_period = 7, 12
+        else:
+            start_period, end_period = 1, 12
+
+    start_period = max(1, min(12, int(start_period or 1)))
+    end_period = max(start_period, min(12, int(end_period or 12)))
+
+    active_qs = ClassSchedule.objects.filter(
+        day_of_week=weekday,
+        start_date__lte=date,
+        end_date__gte=date,
+        start_period__lte=end_period,
+        end_period__gte=start_period,
+    ).select_related("batch", "batch__campus")
+
+    def _collect_mapped(qs):
+        r_ids = set()
+        pairs = []
+        for e in qs:
+            if e.is_online:
+                continue
+            loc = locate_entry(e, index)
+            if loc.get("status") != "mapped":
+                continue
+            for r_info in loc.get("rooms", []):
+                if campus_id and r_info.get("campus_pk") != campus_id:
+                    continue
+                if building_id and r_info.get("building_id") != building_id:
+                    continue
+                r_ids.add(r_info["room_id"])
+                pairs.append((e, r_info))
+        return r_ids, pairs
+
+    index = build_room_index()
+    using_semester_fallback = False
+    room_ids_needed, mapped_pairs = _collect_mapped(active_qs)
+
+    if not mapped_pairs:
+        # Ngoài khung ngày học trực tiếp (hoặc tuần đó chỉ còn lớp online): đối chiếu theo Thứ trong TKB học kỳ đã nhập
+        sem_qs = ClassSchedule.objects.filter(
+            day_of_week=weekday,
+            start_period__lte=end_period,
+            end_period__gte=start_period,
+        ).select_related("batch", "batch__campus")
+        room_ids_needed, mapped_pairs = _collect_mapped(sem_qs)
+        if mapped_pairs:
+            using_semester_fallback = True
+
+    rooms_by_id = {
+        r.pk: r
+        for r in Room.objects.filter(pk__in=room_ids_needed).select_related("floor__building__campus")
+    }
+
+    items = []
+    for e, r_info in mapped_pairs:
+        room_obj = rooms_by_id.get(r_info["room_id"])
+        if not room_obj:
+            continue
+        if room_type:
+            if room_type == "classroom" and room_obj.room_type not in ("classroom", "lab"):
+                continue
+            elif room_type != "classroom" and room_obj.room_type != room_type:
+                continue
+        eval_h = target_hour if target_hour is not None else period_midpoint_hour(e.start_period, e.end_period)
+        items.append({
+            "entry": e,
+            "entry_dict": entry_dict(e, ctx),
+            "room": room_obj,
+            "room_info": r_info,
+            "eval_hour": eval_h,
+        })
+
+    return {
+        "day": weekday,
+        "day_label": DAY_LABELS.get(weekday, f"Thứ {weekday}"),
+        "date": date.strftime("%d/%m/%Y"),
+        "start_period": start_period,
+        "end_period": end_period,
+        "using_semester_fallback": using_semester_fallback,
+        "items": items,
+    }
+
 

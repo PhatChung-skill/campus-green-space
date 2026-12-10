@@ -162,9 +162,12 @@ def _green_reading(rng, base, n_tree):
     t_out, h_out, l_out = base
     cooling = 0.8 + min(2.5, 0.25 * n_tree)
     stability = 1 / (1 + 0.3 * n_tree)
-    temp = t_out - cooling + rng.gauss(0, 0.5 * stability + 0.1)
-    hum = h_out + 4.0 + min(8.0, 1.0 * n_tree) + rng.gauss(0, 1.8 * stability + 0.3)
-    light = l_out * (1 - min(0.4, 0.04 * n_tree)) * rng.uniform(0.92, 1.08)
+    g_temp = rng.gauss(0, 0.5 * stability + 0.1) if rng else 0.0
+    g_hum = rng.gauss(0, 1.8 * stability + 0.3) if rng else 0.0
+    r_light = rng.uniform(0.92, 1.08) if rng else 1.0
+    temp = t_out - cooling + g_temp
+    hum = h_out + 4.0 + min(8.0, 1.0 * n_tree) + g_hum
+    light = l_out * (1 - min(0.4, 0.04 * n_tree)) * r_light
     return temp, hum, light
 
 
@@ -522,36 +525,90 @@ def evaluate_smart_comfort(kind, latest_log, spatial):
     return None
 
 
-def predict_room_environment(room, target_hour=10.0):
+def get_all_rooms_spatial(campus_id=None):
+    """
+    Truy vấn hàng loạt (1 câu SQL PostGIS duy nhất) lấy mật độ cây xanh vùng đệm,
+    trạng thái gần mảng xanh và cấp độ tầng cho toàn bộ phòng.
+    """
+    srid = METRIC_SRID
+    tree_t = Tree._meta.db_table
+    green_t = GreenArea._meta.db_table
+    room_t = Room._meta.db_table
+    floor_t = Floor._meta.db_table
+    bld_t = Building._meta.db_table
+
+    out = {}
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                r.room_id,
+                (SELECT COUNT(*) FROM {tree_t} t
+                  WHERE t.geom IS NOT NULL AND r.geom IS NOT NULL
+                    AND ST_DWithin(ST_Transform(t.geom, {srid}), ST_Transform(r.geom, {srid}), %s)),
+                EXISTS (SELECT 1 FROM {green_t} g
+                  WHERE g.geom IS NOT NULL AND r.geom IS NOT NULL
+                    AND ST_DWithin(ST_Transform(g.geom, {srid}), ST_Transform(r.geom, {srid}), %s)),
+                COALESCE(fl.level, 1)
+            FROM {room_t} r
+            LEFT JOIN {floor_t} fl ON r.floor_id = fl.floor_id
+            LEFT JOIN {bld_t} b ON fl.building_id = b.building_id
+            WHERE (%s IS NULL OR b.campus_id = %s)
+            """,
+            [TREE_RADIUS_M, GREEN_NEAR_M, campus_id, campus_id],
+        )
+        for rid, raw_trees, raw_near, raw_lvl in cur.fetchall():
+            tree_count = int(raw_trees or 0)
+            near_green = bool(raw_near)
+            level = int(raw_lvl or 1)
+            lvl_fac = get_level_factor(level)
+            eff_trees = round(tree_count * lvl_fac, 1)
+
+            if level >= 4:
+                tier = "Thấp"
+                tier_label = f"Tầng {level} (Cách xa ngọn cây - Bóng mát hạn chế)"
+            elif tree_count >= 5 or (tree_count >= 3 and near_green):
+                tier = "Cao" if level <= 2 else "Trung bình"
+                tier_label = f"Tầng {level} (Mật độ phủ xanh {tier.lower()})"
+            elif tree_count >= 2:
+                tier = "Trung bình" if level <= 2 else "Thấp"
+                tier_label = f"Tầng {level} (Che phủ vừa phải)"
+            else:
+                tier = "Thấp"
+                tier_label = f"Tầng {level} (Ít bóng cây)"
+
+            out[int(rid)] = {
+                "tree_count": tree_count,
+                "effective_tree_count": eff_trees,
+                "level": level,
+                "buffer_radius_m": TREE_RADIUS_M,
+                "near_green": near_green,
+                "tier": tier,
+                "tier_label": tier_label,
+            }
+    return out
+
+
+def predict_room_environment(room, target_hour=10.0, spatial=None):
     """
     Dự báo vi khí hậu và đánh giá thông minh cho 1 phòng học tại khung giờ cụ thể (ví dụ: 10h00 sáng).
     Kết hợp đường cong nhiệt bức xạ mặt trời giờ thực và độ che phủ tầng cao.
     """
     base = outdoor_baseline(target_hour)
-    srid = METRIC_SRID
-    tree_t, green_t, room_t = Tree._meta.db_table, GreenArea._meta.db_table, Room._meta.db_table
     level = room.floor.level if (room.floor and room.floor.level) else 1
-    with connection.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT 
-                (SELECT COUNT(*) FROM {tree_t} t 
-                  WHERE ST_DWithin(ST_Transform(t.geom, {srid}), ST_Transform(r.geom, {srid}), %s)),
-                EXISTS (SELECT 1 FROM {green_t} g 
-                  WHERE ST_DWithin(ST_Transform(g.geom, {srid}), ST_Transform(r.geom, {srid}), %s))
-            FROM {room_t} r
-            WHERE r.room_id = %s
-            """,
-            [TREE_RADIUS_M, GREEN_NEAR_M, room.pk],
-        )
-        row = cur.fetchone()
-        n_tree, near_green = (int(row[0] or 0), bool(row[1])) if row else (0, False)
+    if spatial is None:
+        spatial = get_spatial_density("room", room.pk)
+    n_tree = int(spatial.get("tree_count", 0))
+    near_green = bool(spatial.get("near_green", False))
 
     reading = _room_reading(None, base, n_tree, near_green, room.room_type, level=level)
     t, h, l = _finalize(reading)
-    spatial = get_spatial_density("room", room.pk)
+    hh = int(target_hour) % 24
     minute = int(round((target_hour % 1) * 60))
-    time_label = f"{int(target_hour):02d}:{minute:02d}"
+    if minute == 60:
+        hh = (hh + 1) % 24
+        minute = 0
+    time_label = f"{hh:02d}:{minute:02d}"
     log_dict = {
         "temperature": t,
         "humidity": h,
@@ -559,6 +616,40 @@ def predict_room_environment(room, target_hour=10.0):
         "time_label": time_label,
     }
     evaluation = evaluate_smart_comfort("room", log_dict, spatial)
+    return {
+        "target_hour": target_hour,
+        "time_label": time_label,
+        "temperature": t,
+        "humidity": h,
+        "light_intensity": l,
+        "spatial": spatial,
+        "evaluation": evaluation,
+    }
+
+
+def predict_green_environment(green_area, target_hour=12.5, spatial=None):
+    """
+    Dự báo vi khí hậu & nguy cơ khô hạn cho Mảng xanh tại khung giờ cụ thể (ví dụ 12h30 trưa hoặc 14h00 chiều).
+    """
+    base = outdoor_baseline(target_hour)
+    if spatial is None:
+        spatial = get_spatial_density("green_area", green_area.pk)
+    n_tree = int(spatial.get("tree_count", 0))
+    reading = _green_reading(None, base, n_tree)
+    t, h, l = _finalize(reading)
+    hh = int(target_hour) % 24
+    minute = int(round((target_hour % 1) * 60))
+    if minute == 60:
+        hh = (hh + 1) % 24
+        minute = 0
+    time_label = f"{hh:02d}:{minute:02d}"
+    log_dict = {
+        "temperature": t,
+        "humidity": h,
+        "light_intensity": l,
+        "time_label": time_label,
+    }
+    evaluation = evaluate_smart_comfort("green_area", log_dict, spatial)
     return {
         "target_hour": target_hour,
         "time_label": time_label,
@@ -583,16 +674,36 @@ def find_landmark(q_norm, campus_id=None):
     """
     Nhận diện đối tượng mốc lân cận từ chuỗi tìm kiếm:
     - 'gần bãi đậu xe', 'gần bãi xe', 'gần xe học sinh', 'gần bãi xe hơi'...
-    - 'gần căn tin', 'gần phòng thư viện', 'gần phòng a101'...
+    - 'gần căn tin', 'gần phòng thư viện', 'gần phòng a101', 'gần ctsv'...
     - 'gần tòa a', 'gần tòa b'...
     - 'gần bãi cỏ'...
+    Hỗ trợ các từ chỉ vị trí tương đương: gần / sát / cạnh / quanh / xung quanh.
     """
-    m = re.search(r'g[aâà]n\s+(?:khu\s+v[uư][cợ]\s+|v[uư]ng\s+)?([a-z0-9_\s]+)', q_norm)
+    m = re.search(
+        r'\b(?:g[aâà]n|s[aá]t(?:\s+c[aạ]nh)?|c[aạ]nh|xung\s+quanh|quanh)\s+(?:khu\s+v[uư][cợ]\s+|v[uư]ng\s+|ch[oỗ]\s+)?([a-z0-9_\.\s]+)',
+        q_norm,
+    )
     if not m:
         return None
     raw_target = m.group(1).strip()
-    target = re.sub(r'\s+(?:trong\s+truong|co\s+so.*|o\s+.*|ban\s+kinh.*)$', '', raw_target).strip()
+    target = re.sub(
+        r'\s+(?:trong\s+truong|co\s+so.*|o\s+.*|ban\s+kinh.*|duoi\s+\d+.*|cach\s+\d+.*|'
+        r'buoi\s+(?:sang|trua|chieu|toi).*|(?:sang|trua|chieu|toi)(?:\s+nay|\s+mai)?$|'
+        r'vao\s+.*|luc\s+.*|tam\s+\d+.*|thu\s+[2-7a-z]+.*|t[2-7]\b.*|chu\s+nhat.*|hom\s+nay.*|ngay\s+mai.*|'
+        r'tiet\s+\d+.*|nhat$|thoang\s+mat.*|mat\s+me.*|ram\s+mat.*)$',
+        '',
+        raw_target,
+    ).strip()
     target_norm = _norm_str(target)
+    if not target_norm or target_norm in {'nhat', 'day', 'do', 'mang xanh', 'cay xanh', 'khong gian xanh', 'vung xanh'}:
+        return None
+    if target_norm.startswith('nhat '):
+        return None
+
+    # Chuẩn hóa từ đồng nghĩa thông dụng trong trường học
+    target_norm = re.sub(r'\bcang\s+tin\b', 'can tin', target_norm)
+    target_norm = re.sub(r'\bctsv\b', 'cong tac sinh vien', target_norm)
+    target_norm = re.sub(r'\bnha\s+xe\b', 'bai xe', target_norm)
 
     # 1. Thử khớp bãi xe
     p_qs = ParkingArea.objects.filter(geom__isnull=False)
@@ -600,7 +711,7 @@ def find_landmark(q_norm, campus_id=None):
         p_qs = p_qs.filter(campus_id=campus_id)
     if any(k in target_norm for k in ['bai xe', 'bai dau xe', 'xe', 'dau xe', 'do xe', 'gui xe']):
         best_p = None
-        target_tokens = [w for w in target_norm.split() if w not in ['bai', 'xe', 'dau', 'do', 'gui', 'gan']]
+        target_tokens = [w for w in target_norm.split() if w not in ['bai', 'xe', 'dau', 'do', 'gui', 'gan', 'sat', 'canh', 'quanh']]
         if target_tokens:
             for p in p_qs:
                 p_norm = _norm_str(p.name)
@@ -616,38 +727,44 @@ def find_landmark(q_norm, campus_id=None):
     if campus_id:
         b_qs = b_qs.filter(campus_id=campus_id)
     if 'toa' in target_norm.split():
-        tokens = [w for w in target_norm.split() if w not in ['toa', 'gan', 'khu', 'nha']]
+        tokens = [w for w in target_norm.split() if w not in ['toa', 'gan', 'khu', 'nha', 'sat', 'canh', 'quanh']]
+        for b in sorted(b_qs, key=lambda x: len(x.name), reverse=True):
+            b_norm = _norm_str(b.name)
+            if tokens and all(re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', b_norm) for w in tokens):
+                return {"name": b.name, "type": "building", "geom_wkt": b.geom.wkt, "campus_id": b.campus_id}
         for b in b_qs:
             b_norm = _norm_str(b.name)
             if any(re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', b_norm) for w in tokens):
                 return {"name": b.name, "type": "building", "geom_wkt": b.geom.wkt, "campus_id": b.campus_id}
 
-    # 3. Thử khớp phòng / căn tin
-    r_qs = Room.objects.filter(geom__isnull=False)
+    # 3. Thử khớp phòng / căn tin / thư viện / văn phòng
+    r_qs = Room.objects.filter(geom__isnull=False).select_related("floor__building")
     if campus_id:
         r_qs = r_qs.filter(floor__building__campus_id=campus_id)
-    tokens = [w for w in target_norm.split() if w not in ['phong', 'lop', 'gan', 'khu']]
+    tokens = [w for w in target_norm.split() if w not in ['phong', 'lop', 'gan', 'khu', 'sat', 'canh', 'quanh']]
     if tokens:
         # Ưu tiên tìm phòng khớp tất cả các từ trong tokens
         for r in r_qs:
             r_norm = _norm_str(r.name)
             if all(w in r_norm for w in tokens):
                 return {"name": r.name, "type": "room", "geom_wkt": r.geom.wkt, "campus_id": r.floor.building.campus_id}
-        # Nếu chỉ có 1 từ (ví dụ 'a101'), cho phép khớp từ nguyên vẹn
+        # Nếu chỉ có 1 từ (ví dụ 'a101', 'a3.301'), cho phép khớp từ nguyên vẹn
         if len(tokens) == 1:
             for r in r_qs:
                 r_norm = _norm_str(r.name)
                 if any(re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', r_norm) for w in tokens):
                     return {"name": r.name, "type": "room", "geom_wkt": r.geom.wkt, "campus_id": r.floor.building.campus_id}
 
-    # 4. Thử khớp mảng xanh
+    # 4. Thử khớp mảng xanh cụ thể (vd: 'gần bãi cỏ', 'gần vườn hoa hồng')
     g_qs = GreenArea.objects.filter(geom__isnull=False)
     if campus_id:
         g_qs = g_qs.filter(campus_id=campus_id)
-    for g in g_qs:
-        g_norm = _norm_str(g.name)
-        if any(w in g_norm for w in target_norm.split() if w not in ['mang', 'gan', 'khu']):
-            return {"name": g.name, "type": "green", "geom_wkt": g.geom.wkt, "campus_id": g.campus_id}
+    green_tokens = [w for w in target_norm.split() if w not in ['mang', 'xanh', 'gan', 'khu', 'sat', 'canh', 'quanh']]
+    if green_tokens:
+        for g in g_qs:
+            g_norm = _norm_str(g.name)
+            if any(w in g_norm for w in green_tokens):
+                return {"name": g.name, "type": "green", "geom_wkt": g.geom.wkt, "campus_id": g.campus_id}
 
     return None
 
@@ -1127,3 +1244,373 @@ def analyze_tree_deficit_zones(campus_id=None, target_hour=None, now=None):
         "total_trees_needed": sum(z["trees_needed"] for z in zones),
     }
     return zones, meta
+
+
+# ═════════════════════════════════════════════════════════════════
+# PHÂN TÍCH MỞ RỘNG: BÃI XE RÂM MÁT, KHOẢNG CÁCH LÂN CẬN, AN TOÀN CÂY & TIẾP CẬN XANH
+# ═════════════════════════════════════════════════════════════════
+
+def compute_entity_distances(table_kind, target_wkt, campus_id=None):
+    """
+    Tính khoảng cách mét chính xác (PostGIS EPSG:32648) từ các đối tượng thuộc `table_kind`
+    ('room' | 'parking' | 'green' | 'tree' | 'building') tới hình học mốc `target_wkt` (SRID 4326).
+    Trả về dict: {pk: distance_m}.
+    """
+    if not target_wkt:
+        return {}
+    srid = METRIC_SRID
+    out = {}
+    with connection.cursor() as cur:
+        if table_kind == "room":
+            cur.execute(
+                f"""
+                SELECT r.room_id,
+                       ROUND(ST_Distance(ST_Transform(r.geom, {srid}), ST_Transform(ST_GeomFromText(%s, 4326), {srid}))::numeric, 1)
+                FROM map_app_room r
+                LEFT JOIN map_app_floor fl ON r.floor_id = fl.floor_id
+                LEFT JOIN map_app_building b ON fl.building_id = b.building_id
+                WHERE r.geom IS NOT NULL AND (%s IS NULL OR b.campus_id = %s)
+                """,
+                [target_wkt, campus_id, campus_id],
+            )
+        elif table_kind == "parking":
+            cur.execute(
+                f"""
+                SELECT p.parking_id,
+                       ROUND(ST_Distance(ST_Transform(p.geom, {srid}), ST_Transform(ST_GeomFromText(%s, 4326), {srid}))::numeric, 1)
+                FROM map_app_parkingarea p
+                WHERE p.geom IS NOT NULL AND (%s IS NULL OR p.campus_id = %s)
+                """,
+                [target_wkt, campus_id, campus_id],
+            )
+        elif table_kind == "green":
+            cur.execute(
+                f"""
+                SELECT g.area_id,
+                       ROUND(ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(ST_GeomFromText(%s, 4326), {srid}))::numeric, 1)
+                FROM map_app_greenarea g
+                WHERE g.geom IS NOT NULL AND (%s IS NULL OR g.campus_id = %s)
+                """,
+                [target_wkt, campus_id, campus_id],
+            )
+        elif table_kind == "tree":
+            cur.execute(
+                f"""
+                SELECT t.tree_id,
+                       ROUND(ST_Distance(ST_Transform(t.geom, {srid}), ST_Transform(ST_GeomFromText(%s, 4326), {srid}))::numeric, 1)
+                FROM map_app_tree t
+                WHERE t.geom IS NOT NULL AND (%s IS NULL OR t.campus_id = %s)
+                """,
+                [target_wkt, campus_id, campus_id],
+            )
+        elif table_kind == "building":
+            cur.execute(
+                f"""
+                SELECT b.building_id,
+                       ROUND(ST_Distance(ST_Transform(b.geom, {srid}), ST_Transform(ST_GeomFromText(%s, 4326), {srid}))::numeric, 1)
+                FROM map_app_building b
+                WHERE b.geom IS NOT NULL AND (%s IS NULL OR b.campus_id = %s)
+                """,
+                [target_wkt, campus_id, campus_id],
+            )
+        else:
+            return {}
+        for pk, dist in cur.fetchall():
+            out[int(pk)] = float(dist or 0.0)
+    return out
+
+
+def analyze_parking_shade(campus_id=None, target_hour=None, now=None):
+    """
+    Phân tích độ che phủ bóng mát của từng Bãi gửi xe qua PostGIS (ST_Difference / ST_Buffer 5.5m).
+    Phục vụ nhu cầu thực tế của sinh viên & giảng viên: 'bãi xe mát buổi trưa', 'bãi gửi xe râm mát',
+    'bãi xe ít nắng chiều'.
+    """
+    srid = METRIC_SRID
+    r = 5.5
+    sun = _sun_exposure(target_hour, now)
+    items = []
+
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT q.parking_id, q.name, q.campus_id, q.campus_name, q.capacity, q.description,
+                   q.image_1, q.image_2, q.image_3,
+                   ST_Area(q.pm) AS total_sqm,
+                   ST_Area(q.un) AS unshaded_sqm,
+                   ST_AsGeoJSON(q.geom4326) AS geojson,
+                   ST_Y(ST_Centroid(q.geom4326)) AS lat,
+                   ST_X(ST_Centroid(q.geom4326)) AS lng,
+                   (SELECT COUNT(*) FROM map_app_tree t
+                     WHERE t.geom IS NOT NULL AND t.campus_id = q.campus_id
+                       AND ST_DWithin(ST_Transform(t.geom, {srid}), q.pm, 10.0)) AS trees_near
+            FROM (
+                SELECT p.parking_id, p.name, p.campus_id, c.name AS campus_name,
+                       p.capacity, p.description, p.image_1, p.image_2, p.image_3, p.geom AS geom4326, m.pm,
+                       ST_CollectionExtract(
+                           ST_MakeValid(ST_Difference(m.pm, COALESCE(cn.canopy, ST_GeomFromText('POLYGON EMPTY', {srid})))),
+                           3
+                       ) AS un
+                FROM map_app_parkingarea p
+                LEFT JOIN map_app_campus c ON c.campus_id = p.campus_id
+                CROSS JOIN LATERAL (SELECT ST_MakeValid(ST_Transform(p.geom, {srid})) AS pm) m
+                LEFT JOIN LATERAL (
+                    SELECT ST_Union(ST_Buffer(ST_Transform(t.geom, {srid}), {r})) AS canopy
+                    FROM map_app_tree t
+                    WHERE t.geom IS NOT NULL AND t.campus_id = p.campus_id
+                      AND ST_DWithin(ST_Transform(t.geom, {srid}), m.pm, {r})
+                ) cn ON TRUE
+                WHERE p.geom IS NOT NULL AND (%s IS NULL OR p.campus_id = %s)
+            ) q
+            ORDER BY q.campus_id, q.parking_id;
+            """,
+            [campus_id, campus_id],
+        )
+        rows = cur.fetchall()
+
+    for (pk, name, camp_id, camp_name, cap, desc_raw, img1, img2, img3,
+         total, unshaded, gj_str, lat, lng, trees_near) in rows:
+        total = float(total or 0.0)
+        unshaded = min(total, max(0.0, float(unshaded or 0.0)))
+        shaded = max(0.0, total - unshaded)
+        shaded_pct = int(round((shaded / total) * 100)) if total > 0 else 0
+        trees_near = int(trees_near or 0)
+
+        ratio_shaded = (shaded / total) if total > 0 else 0.0
+        eff_temp = round(sun["shade_temp"] * ratio_shaded + sun["surface_temp"] * (1.0 - ratio_shaded), 1)
+        cooling_diff = round(sun["surface_temp"] - eff_temp, 1)
+
+        if shaded_pct >= 45 or trees_near >= 6:
+            tier = "Cao"
+            badge = f"🌳 Râm mát tốt ({shaded_pct}% bóng cây · {trees_near} cây)"
+            color = "#15803d"
+        elif shaded_pct >= 18 or trees_near >= 2:
+            tier = "Trung bình"
+            badge = f"🌤️ Có bóng mát đan xen ({shaded_pct}% bóng cây · {trees_near} cây)"
+            color = "#0284c7"
+        else:
+            tier = "Thấp"
+            badge = f"☀️ Ít bóng cây ({shaded_pct}% bóng cây · {trees_near} cây)"
+            color = "#ea580c"
+
+        env_note = f"{badge} · Bề mặt ~{eff_temp}°C lúc {sun['hour_label']}"
+        if cooling_diff >= 1.0:
+            env_note += f" (dịu hơn nắng ~{cooling_diff}°C)"
+
+        detail_desc = (
+            f"Diện tích {round(total)} m², vùng râm mát {round(shaded)} m² ({shaded_pct}%) nhờ {trees_near} cây lân cận. "
+            f"Nhiệt độ ước tính lúc {sun['hour_label']}: ~{eff_temp}°C (dưới tán cây ~{sun['shade_temp']}°C, ngoài nắng ~{sun['surface_temp']}°C)."
+        )
+        if desc_raw:
+            detail_desc = f"{desc_raw} · {detail_desc}"
+
+        items.append({
+            "id": pk,
+            "name": name,
+            "campus_pk": camp_id,
+            "campus": camp_name or "",
+            "capacity": cap,
+            "total_sqm": round(total, 1),
+            "shaded_sqm": round(shaded, 1),
+            "shaded_pct": shaded_pct,
+            "trees_near": trees_near,
+            "effective_temp": eff_temp,
+            "hour_label": sun["hour_label"],
+            "tier": tier,
+            "color": color,
+            "badge": badge,
+            "env_note": env_note,
+            "description": detail_desc,
+            "lat": float(lat) if lat else 0.0,
+            "lng": float(lng) if lng else 0.0,
+            "geojson": json.loads(gj_str) if gj_str else None,
+            "images": [img1 or None, img2 or None, img3 or None],
+        })
+
+    items.sort(key=lambda x: (-x["shaded_pct"], -x["trees_near"], -(x["capacity"] or 0)))
+    return items, sun
+
+
+def analyze_tree_safety_risks(campus_id=None, near_wkt=None, near_name=""):
+    """
+    Phân tích an toàn cây xanh & ưu tiên cắt tỉa trước mùa mưa bão qua PostGIS:
+    Đo khoảng cách thực tế (mét) từ cây cần chăm sóc tới Tòa nhà gần nhất và Bãi xe gần nhất.
+    """
+    srid = METRIC_SRID
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT t.tree_id, t.species, t.health_status, t.description,
+                   t.campus_id, c.name AS campus_name,
+                   t.image_1, t.image_2, t.image_3,
+                   ST_Y(t.geom) AS lat, ST_X(t.geom) AS lng,
+                   (SELECT b.name FROM map_app_building b
+                     WHERE b.campus_id = t.campus_id AND b.geom IS NOT NULL
+                     ORDER BY ST_Distance(ST_Transform(b.geom, {srid}), ST_Transform(t.geom, {srid})) LIMIT 1) AS near_bld,
+                   (SELECT ROUND(ST_Distance(ST_Transform(b.geom, {srid}), ST_Transform(t.geom, {srid}))::numeric, 1)
+                      FROM map_app_building b
+                     WHERE b.campus_id = t.campus_id AND b.geom IS NOT NULL
+                     ORDER BY ST_Distance(ST_Transform(b.geom, {srid}), ST_Transform(t.geom, {srid})) LIMIT 1) AS bld_dist,
+                   (SELECT p.name FROM map_app_parkingarea p
+                     WHERE p.campus_id = t.campus_id AND p.geom IS NOT NULL
+                     ORDER BY ST_Distance(ST_Transform(p.geom, {srid}), ST_Transform(t.geom, {srid})) LIMIT 1) AS near_park,
+                   (SELECT ROUND(ST_Distance(ST_Transform(p.geom, {srid}), ST_Transform(t.geom, {srid}))::numeric, 1)
+                      FROM map_app_parkingarea p
+                     WHERE p.campus_id = t.campus_id AND p.geom IS NOT NULL
+                     ORDER BY ST_Distance(ST_Transform(p.geom, {srid}), ST_Transform(t.geom, {srid})) LIMIT 1) AS park_dist
+            FROM map_app_tree t
+            LEFT JOIN map_app_campus c ON c.campus_id = t.campus_id
+            WHERE t.geom IS NOT NULL AND (%s IS NULL OR t.campus_id = %s)
+            ORDER BY CASE WHEN t.health_status = 'needs_care' THEN 0 ELSE 1 END, t.tree_id;
+            """,
+            [campus_id, campus_id],
+        )
+        rows = cur.fetchall()
+
+    lm_dists = compute_entity_distances("tree", near_wkt, campus_id=campus_id) if near_wkt else {}
+    care_rows = [r for r in rows if r[2] == "needs_care"]
+    chosen = care_rows if care_rows else rows[:3]
+
+    out = []
+    for (pk, species, health, desc, camp_id, camp_name, img1, img2, img3,
+         lat, lng, near_bld, bld_dist, near_park, park_dist) in chosen:
+        bld_d = float(bld_dist) if bld_dist is not None else 999.0
+        park_d = float(park_dist) if park_dist is not None else 999.0
+        lm_d = lm_dists.get(int(pk))
+
+        nearest_infra = []
+        if near_bld and bld_d <= 35.0:
+            nearest_infra.append(f"cách {near_bld} {bld_d:.0f}m")
+        if near_park and park_d <= 35.0:
+            nearest_infra.append(f"cách {near_park} {park_d:.0f}m")
+        infra_str = ", ".join(nearest_infra)
+
+        min_infra_d = min(bld_d, park_d)
+        if health == "needs_care" and min_infra_d <= 20.0:
+            env_note = f"🚨 ƯU TIÊN CẮT TỈA AN TOÀN ({infra_str}) · Đề xuất kiểm tra cành & gia cố rễ"
+            risk_bonus = 300 - int(min_infra_d * 5)
+        elif health == "needs_care":
+            env_note = f"⚠️ CẦN CHĂM SÓC: Đề xuất kiểm tra và cắt tỉa cành{(' · ' + infra_str) if infra_str else ''}"
+            risk_bonus = 150
+        else:
+            env_note = f"✅ Sinh trưởng ổn định{(' · ' + infra_str) if infra_str else ''}"
+            risk_bonus = 0
+
+        if lm_d is not None and near_name:
+            env_note = f"📍 Cách {near_name} {lm_d:.0f}m · " + env_note
+            risk_bonus += max(0, 200 - int(lm_d * 4))
+
+        out.append({
+            "id": int(pk),
+            "species": species or "Cây xanh",
+            "health_status": health,
+            "description": desc or "Cây cần cắt tỉa cành vươn cao, kiểm tra sâu bệnh và gia cố rễ trước mùa mưa bão.",
+            "campus_pk": camp_id,
+            "campus": camp_name or "",
+            "lat": float(lat) if lat else 0.0,
+            "lng": float(lng) if lng else 0.0,
+            "env_note": env_note,
+            "min_infra_dist": min_infra_d,
+            "landmark_dist": lm_d,
+            "risk_bonus": risk_bonus,
+            "images": [img1 or None, img2 or None, img3 or None],
+        })
+
+    out.sort(key=lambda x: (-x["risk_bonus"], x["min_infra_dist"]))
+    return out
+
+
+def analyze_green_accessibility_ranking(campus_id=None, target="building", prefer_far=True, floor_height=3.5):
+    """
+    Xếp hạng Tòa nhà hoặc Phòng học theo khoảng cách tiếp cận Không gian xanh 2D/3D (PostGIS EPSG:32648).
+    - prefer_far=True: Tìm tòa nhà / phòng học XA mảng xanh nhất (thiếu tiếp cận xanh).
+    - prefer_far=False: Tìm tòa nhà / phòng học GẦN mảng xanh nhất (tiếp cận xanh tốt nhất).
+    """
+    srid = METRIC_SRID
+    items = []
+    with connection.cursor() as cur:
+        if target == "room":
+            cur.execute(
+                f"""
+                SELECT r.room_id, r.name, r.room_type,
+                       fl.floor_id, fl.name AS floor_name, COALESCE(fl.level, 1) AS lvl,
+                       b.building_id, b.name AS building_name,
+                       c.campus_id, c.name AS campus_name,
+                       r.image_1, r.image_2, r.image_3,
+                       ST_Y(r.geom) AS lat, ST_X(r.geom) AS lng,
+                       (SELECT g.name FROM map_app_greenarea g
+                         WHERE g.campus_id = c.campus_id AND g.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(r.geom, {srid})) LIMIT 1) AS green_name,
+                       (SELECT ROUND(ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(r.geom, {srid}))::numeric, 1)
+                          FROM map_app_greenarea g
+                         WHERE g.campus_id = c.campus_id AND g.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(r.geom, {srid})) LIMIT 1) AS green_dist_m,
+                       (SELECT ROUND(ST_Distance(ST_Transform(t.geom, {srid}), ST_Transform(r.geom, {srid}))::numeric, 1)
+                          FROM map_app_tree t
+                         WHERE t.campus_id = c.campus_id AND t.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(t.geom, {srid}), ST_Transform(r.geom, {srid})) LIMIT 1) AS tree_dist_m
+                FROM map_app_room r
+                INNER JOIN map_app_floor fl ON r.floor_id = fl.floor_id
+                INNER JOIN map_app_building b ON fl.building_id = b.building_id
+                INNER JOIN map_app_campus c ON b.campus_id = c.campus_id
+                WHERE r.geom IS NOT NULL AND r.room_type IN ('classroom', 'lab')
+                  AND (%s IS NULL OR c.campus_id = %s);
+                """,
+                [campus_id, campus_id],
+            )
+            for (rid, rname, rtype, fl_id, fl_name, lvl, bld_id, bld_name,
+                 camp_id, camp_name, img1, img2, img3, lat, lng, gname, gdist, tdist) in cur.fetchall():
+                horiz = float(gdist) if gdist is not None else 999.0
+                vert = max(0, int(lvl or 1) - 1) * float(floor_height)
+                dist_3d = round((horiz ** 2 + vert ** 2) ** 0.5, 1)
+                tdist_f = float(tdist) if tdist is not None else 999.0
+                items.append({
+                    "kind": "room",
+                    "id": int(rid), "name": rname, "room_type": rtype,
+                    "floor_id": int(fl_id), "floor_name": fl_name or f"Tầng {lvl}", "level": int(lvl or 1),
+                    "building_id": int(bld_id), "building_name": bld_name,
+                    "campus_pk": int(camp_id), "campus": camp_name,
+                    "lat": float(lat), "lng": float(lng),
+                    "green_name": gname or "Mảng xanh",
+                    "horiz_m": horiz, "dist_3d_m": dist_3d, "tree_dist_m": tdist_f,
+                    "images": [img1 or None, img2 or None, img3 or None],
+                })
+            items.sort(key=lambda x: (-x["dist_3d_m"] if prefer_far else x["dist_3d_m"], x["name"]))
+        else:
+            cur.execute(
+                f"""
+                SELECT b.building_id, b.name, c.campus_id, c.name AS campus_name,
+                       b.image_1, b.image_2, b.image_3,
+                       ST_Y(ST_Centroid(b.geom)) AS lat, ST_X(ST_Centroid(b.geom)) AS lng,
+                       (SELECT g.name FROM map_app_greenarea g
+                         WHERE g.campus_id = c.campus_id AND g.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(ST_Centroid(b.geom), {srid})) LIMIT 1) AS green_name,
+                       (SELECT ROUND(ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(ST_Centroid(b.geom), {srid}))::numeric, 1)
+                          FROM map_app_greenarea g
+                         WHERE g.campus_id = c.campus_id AND g.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(g.geom, {srid}), ST_Transform(ST_Centroid(b.geom), {srid})) LIMIT 1) AS green_dist_m,
+                       (SELECT ROUND(ST_Distance(ST_Transform(t.geom, {srid}), ST_Transform(ST_Centroid(b.geom), {srid}))::numeric, 1)
+                          FROM map_app_tree t
+                         WHERE t.campus_id = c.campus_id AND t.geom IS NOT NULL
+                         ORDER BY ST_Distance(ST_Transform(t.geom, {srid}), ST_Transform(ST_Centroid(b.geom), {srid})) LIMIT 1) AS tree_dist_m
+                FROM map_app_building b
+                INNER JOIN map_app_campus c ON b.campus_id = c.campus_id
+                WHERE b.geom IS NOT NULL AND (%s IS NULL OR c.campus_id = %s);
+                """,
+                [campus_id, campus_id],
+            )
+            for (bid, bname, camp_id, camp_name, img1, img2, img3, lat, lng, gname, gdist, tdist) in cur.fetchall():
+                horiz = float(gdist) if gdist is not None else 999.0
+                tdist_f = float(tdist) if tdist is not None else 999.0
+                items.append({
+                    "kind": "building",
+                    "id": int(bid), "name": bname,
+                    "campus_pk": int(camp_id), "campus": camp_name,
+                    "lat": float(lat), "lng": float(lng),
+                    "green_name": gname or "Mảng xanh",
+                    "horiz_m": horiz, "dist_3d_m": horiz, "tree_dist_m": tdist_f,
+                    "images": [img1 or None, img2 or None, img3 or None],
+                })
+            items.sort(key=lambda x: (-x["horiz_m"] if prefer_far else x["horiz_m"], x["name"]))
+    return items
+

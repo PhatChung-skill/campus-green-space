@@ -113,6 +113,30 @@ html,body{height:100%;overflow:hidden;font-family:"Be Vietnam Pro","Segoe UI",sa
 .room-dot{width:10px;height:10px;border-radius:50%;background:#f9a8d4;border:1.5px solid #db2777;flex-shrink:0}
 .room-title{font-weight:600}
 .room-type-label{font-size:11px;color:#9d174d}
+.room-item.matched-free{border-color:#86efac;background:#f0fdf4}
+.room-item.matched-free:hover{border-color:#16a34a;background:#dcfce7}
+.room-item.matched-free.active{border-color:#15803d;background:#dcfce7;font-weight:600}
+.room-item.matched-free .room-dot{background:#22c55e;border-color:#15803d}
+.room-item.matched-free .room-type-label{color:#166534}
+.room-item.dimmed-other{border-color:#e2e8f0;background:#f8fafc;opacity:.75}
+.room-item.dimmed-other:hover{border-color:#94a3b8;opacity:1}
+.room-item.dimmed-other .room-dot{background:#cbd5e1;border-color:#64748b}
+.room-item.dimmed-other .room-type-label{color:#64748b}
+.room-filter-banner{background:#f0fdf4;border:1.5px solid #86efac;border-radius:11px;padding:9px 11px;margin-bottom:9px;font-size:11.5px;color:#14532d}
+.rfb-back-results{width:100%;display:flex;align-items:center;justify-content:center;gap:5px;padding:6px 10px;margin-bottom:8px;border-radius:8px;border:1.5px solid #22c55e;background:#ffffff;color:#14532d;font-family:inherit;font-size:11.5px;font-weight:700;cursor:pointer;transition:all .15s;box-shadow:0 1px 3px rgba(20,83,45,.08)}
+.rfb-back-results:hover{background:#dcfce7;border-color:#15803d;color:#0b3d2e}
+.rfb-top{display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;margin-bottom:5px}
+.rfb-clear{background:#fff;border:1px solid #bbf7d0;color:#166534;border-radius:6px;padding:2px 7px;font-size:10.5px;font-weight:700;cursor:pointer}
+.rfb-clear:hover{background:#dcfce7}
+.rfb-legend{display:flex;align-items:center;gap:10px;font-size:10.5px;color:#166534;margin-bottom:7px}
+.rfb-legend span{display:inline-flex;align-items:center;gap:4px}
+.rfb-dot-green{width:9px;height:9px;border-radius:50%;background:#22c55e;border:1.5px solid #14532d;display:inline-block}
+.rfb-dot-grey{width:8px;height:8px;border-radius:50%;background:#cbd5e1;border:1.5px solid #64748b;display:inline-block}
+.rfb-tabs{display:flex;gap:5px}
+.rfb-tab{flex:1;padding:5px 7px;border-radius:8px;border:1px solid #bbf7d0;background:#fff;color:#166534;font-size:11px;font-weight:600;cursor:pointer;text-align:center;transition:all .15s}
+.rfb-tab.active{background:#15803d;border-color:#15803d;color:#fff}
+.free-pin-tooltip{background:#14532d!important;color:#fff!important;border:1.5px solid #86efac!important;border-radius:999px!important;padding:1px 7px!important;font-family:"Be Vietnam Pro",sans-serif!important;font-size:10px!important;font-weight:700!important;box-shadow:0 2px 8px rgba(0,0,0,.22)!important}
+.free-pin-tooltip:before{display:none!important}
 
 /* ── Room detail panel ── */
 #room-detail-panel .rdp-scroll{flex:1;min-height:0;overflow-y:auto;padding:16px}
@@ -759,14 +783,73 @@ html,body{height:100%;overflow:hidden;font-family:"Be Vietnam Pro","Segoe UI",sa
 
 /* Re-apply mobile overrides after the base search and statistics styles below. */
 @media(max-width:768px){
-  #search-section{position:absolute;top:calc(env(safe-area-inset-top, 0px) + 10px);left:12px;right:12px;padding:0;border:0;background:transparent;z-index:1100}
-  .search-wrap{min-height:54px;padding:10px 15px;border:1px solid #e1ece5;border-radius:999px;box-shadow:0 5px 22px rgba(11,61,46,.17)}
-  .search-icon{font-size:17px}
-  #search-input{font-size:15px}
-  #search-results{left:0;right:0;top:calc(100% + 8px);max-height:calc(100dvh - 235px);border-radius:16px;z-index:1200}
-  #stats-toggle-btn{left:12px;right:auto;bottom:calc(var(--mobile-sheet-height, clamp(90px,13dvh,120px)) + 12px + env(safe-area-inset-bottom, 0px));padding:9px 12px;font-size:11px}
+  /* ── Điện thoại: ô tìm kiếm nằm TRONG luồng của sidebar (không còn đè lên tiêu đề / chọn cơ sở) ── */
+  #app{height:100vh;height:100dvh}
+  #sidebar{padding-top:env(safe-area-inset-top, 0px)}
+  .sb-header{padding:10px 14px 10px}
+  .sb-header > div:first-child{margin-bottom:8px!important}
+  .sb-brand{gap:10px}
+  .sb-brand-icon{width:34px;height:34px;border-radius:11px}
+  .sb-brand-icon svg{width:18px;height:18px}
+  .sb-brand h1{font-size:12px}
+  .sb-brand p{font-size:10.5px;margin-top:0}
+  .sb-close-mobile{width:32px;height:32px;font-size:15px}
+  .sb-campus-label{display:none}
+  .sb-campus-wrap::after{margin-top:0}
+  #campus-select{padding:9px 34px 9px 12px;font-size:13px;border-radius:11px}
+
+  #search-section{position:relative;top:auto;left:auto;right:auto;padding:10px 12px 6px;border-bottom:1px solid #cde5d6;background:#ffffff;z-index:30}
+  .search-wrap{min-height:44px;padding:7px 13px;border:1.5px solid #cde5d6;border-radius:999px;box-shadow:none;background:#f7fbf8}
+  .search-wrap:focus-within{background:#fff}
+  .search-icon{font-size:16px}
+  #search-input{font-size:14px;min-width:0;text-overflow:ellipsis}
+  #search-clear{font-size:18px;padding:2px 4px}
+  .quick-filter-bar{margin:6px -12px 0;padding:2px 12px 6px;scrollbar-width:none;-ms-overflow-style:none;scroll-snap-type:x proximity}
+  .quick-filter-bar::-webkit-scrollbar{display:none;height:0}
+  .qf-chip{font-size:11.5px;padding:5px 11px;scroll-snap-align:start}
+  #search-results{left:12px;right:12px;top:calc(100% - 2px);max-height:calc(100dvh - 190px);border-radius:14px;z-index:1200;-webkit-overflow-scrolling:touch}
+  .sr-item{padding:9px 12px}
+  .sr-name{font-size:13px}
+  .sr-sub{font-size:11px;line-height:1.45;word-break:break-word}
+  .sr-free-floor-btn{padding:6px 10px!important;font-size:11.5px!important}
+  .sr-reset-btn{position:sticky;bottom:0}
+
+  /* Lớp hiển thị: thu gọn thành 1 hàng chip cuộn ngang */
+  #layer-section{padding:8px 12px 8px}
+  #layer-section .sb-section-title{margin-bottom:6px}
+  .layer-grid{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:6px;padding-bottom:2px;scrollbar-width:none}
+  .layer-grid::-webkit-scrollbar{display:none}
+  .layer-chip{flex:0 0 auto;padding:6px 10px;font-size:12px;white-space:nowrap}
+
+  /* Trạng thái trống & footer gọn hơn */
+  #detail-empty{padding:18px 16px;gap:6px}
+  #detail-empty .empty-icon{font-size:36px}
+  #detail-empty p{font-size:12.5px}
+  .sb-footer{padding:8px 12px calc(8px + env(safe-area-inset-bottom, 0px));gap:6px;flex-wrap:nowrap}
+  .sb-footer .sb-home-link{flex-basis:auto}
+  .sb-btn{padding:9px 6px;font-size:12.5px;border-radius:11px}
+
+  /* Panel tòa nhà / tầng / phòng */
+  .dp-header{padding:9px 12px 8px}
+  .dp-title{font-size:15px}
+  #building-panel .bp-scroll,#floor-panel .fp-scroll,#room-detail-panel .rdp-scroll{padding:10px 12px}
+  #bp-track,#bp-track img{height:120px}
+  .floor-item{padding:9px 11px}
+  .room-filter-banner{padding:8px 9px}
+  .rfb-back-results{font-size:11.5px;padding:7px 8px}
+  .rfb-legend{flex-wrap:wrap;gap:6px 10px}
+  .rfb-tab{font-size:10.5px;padding:6px 4px}
+  .env-grid{gap:5px}
+  .env-cell b{font-size:14px}
+  .sched-table{display:block;overflow-x:auto;white-space:nowrap}
+
+  /* Nút nổi trên bản đồ không che nhau */
+  #sidebar-toggle{top:calc(env(safe-area-inset-top, 0px) + 12px)}
+  .leaflet-top.leaflet-right{top:calc(env(safe-area-inset-top, 0px) + 12px)!important}
+  .map-legend-card{left:12px;right:12px;bottom:calc(64px + env(safe-area-inset-bottom, 0px));max-width:none;padding:9px 11px}
+  #stats-toggle-btn{left:12px;right:auto;bottom:calc(14px + env(safe-area-inset-bottom, 0px));padding:9px 12px;font-size:11px}
   #stats-panel{position:absolute;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));width:auto;max-height:82dvh;border-radius:18px;z-index:1250}
-  #access-toggle-btn{left:auto;right:12px;bottom:calc(var(--mobile-sheet-height, clamp(90px,13dvh,120px)) + 12px + env(safe-area-inset-bottom, 0px));padding:9px 11px;font-size:10px}
+  #access-toggle-btn{left:auto;right:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));padding:9px 11px;font-size:10px}
   #access-panel{position:absolute;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom, 0px));width:auto;height:48dvh;max-height:calc(100dvh - 100px);border-radius:18px;z-index:1250;transition:height .22s ease}
   #access-panel.dragging{transition:none}
   .ap-header{padding:20px 12px 11px;touch-action:pan-y}
@@ -815,15 +898,21 @@ html,body{height:100%;overflow:hidden;font-family:"Be Vietnam Pro","Segoe UI",sa
   <div id="search-section">
     <div class="search-wrap">
       <span class="search-icon">🔍</span>
-      <input type="text" id="search-input" placeholder="Tìm kiếm..." autocomplete="off">
+      <input type="text" id="search-input" placeholder="Tìm phòng mát buổi chiều, bãi xe râm trưa, TKB..." autocomplete="off">
       <button id="search-clear" title="Xóa">✕</button>
     </div>
     <div class="quick-filter-bar" id="quick-filter-bar">
       <button type="button" class="qf-chip" data-q="thoang mat">🍃 Phòng mát</button>
+      <button type="button" class="qf-chip" data-q="phòng học thoáng mát buổi chiều">🌤️ Phòng mát chiều</button>
+      <button type="button" class="qf-chip" data-q="bãi xe mát buổi trưa">🅿️ Bãi xe râm trưa</button>
+      <button type="button" class="qf-chip" data-q="chỗ nghỉ trưa mát mẻ">🌿 Chỗ nghỉ trưa</button>
+      <button type="button" class="qf-chip" data-q="lớp đang học ở phòng nóng buổi chiều">🔥 Lớp học phòng nóng</button>
       <button type="button" class="qf-chip" data-q="du anh sang">☀️ Đủ sáng</button>
       <button type="button" class="qf-chip" data-q="can tuoi">💧 Cần tưới</button>
+      <button type="button" class="qf-chip" data-q="cây cần cắt tỉa">⚠️ Cây cần cắt tỉa</button>
       <button type="button" class="qf-chip" data-q="nhieu cay">🌳 Nhiều cây</button>
       <button type="button" class="qf-chip" data-q="khu vực cần bổ sung cây xanh">🌱 Cần bổ sung cây</button>
+      <button type="button" class="qf-chip" data-q="tòa nhà xa mảng xanh nhất">📏 Tiếp cận xanh 3D</button>
     </div>
     <div id="search-results"></div>
   </div>
@@ -1210,6 +1299,7 @@ function syncCampusMapView(campusPk) {
 
 document.getElementById('campus-select').addEventListener('change', function() {
   var pk = this.value;
+  if (window.clearSavedSearchPayload) window.clearSavedSearchPayload();
   syncCampusMapView(pk);
   if (!pk) {
     if (campusLayerRef && campusLayerRef.getBounds().isValid())
@@ -1293,6 +1383,7 @@ function goBrowse() {
   clearFloorLayer();
   clearRoomLayer();
   clearSelectionHighlight();
+  window.activeSearchRoomFilter = null;
   selBuildingId = null; selFloorId = null;
   showPanel('browse-panel');
   closeDetail();
@@ -1473,6 +1564,18 @@ function renderFloorList(geojson, bId, bName, campusLabel) {
     return;
   }
 
+  if (window.activeSearchRoomFilter && typeof window.reopenLastSearchResults === 'function' && window.hasSavedFreeRoomSearch && window.hasSavedFreeRoomSearch()) {
+    var backFreeFromBld = document.createElement('button');
+    backFreeFromBld.type = 'button';
+    backFreeFromBld.className = 'rfb-back-results';
+    backFreeFromBld.innerHTML = '← Quay về DS phòng trống (Tầng / Tòa khác)';
+    backFreeFromBld.addEventListener('click', function(e) {
+      e.stopPropagation();
+      window.reopenLastSearchResults();
+    });
+    fl.appendChild(backFreeFromBld);
+  }
+
   // Hiện ranh giới tất cả tầng trên map (nhạt)
   clearFloorLayer();
   activeFloorLayer = L.geoJSON(geojson, {
@@ -1498,14 +1601,24 @@ function renderFloorList(geojson, bId, bName, campusLabel) {
     item.addEventListener('click', function(){ selectFloor(flId, nm, lvl, f, bName, campusLabel); });
     fl.appendChild(item);
 
-    // Prefetch số phòng
+    // Prefetch số phòng (hiển thị luôn số phòng trống khớp nếu đang ở chế độ lọc tìm kiếm)
     fetch(API_ROOMS + flId + '/')
       .then(function(r){ return r.json(); })
       .then(function(rd){
-        var cnt = (rd.features||[]).length;
+        var rFeats = rd.features || [];
+        var cnt = rFeats.length;
         roomCache[flId] = rd;
         var el = document.getElementById('rc-'+flId);
-        if (el) el.textContent = cnt ? cnt+' phòng' : 'Chưa có phòng';
+        if (!el) return;
+        var flt = window.activeSearchRoomFilter;
+        if (flt && flt.roomIds) {
+          var mCnt = rFeats.filter(function(rf){ return Boolean(flt.roomIds[String(rf.id || rf.properties.pk)]); }).length;
+          el.innerHTML = mCnt > 0
+            ? '<b style="color:#15803d;">✅ ' + mCnt + ' trống</b> / ' + cnt
+            : '0 trống / ' + cnt;
+        } else {
+          el.textContent = cnt ? cnt+' phòng' : 'Chưa có phòng';
+        }
       }).catch(function(){
         var el = document.getElementById('rc-'+flId);
         if (el) el.textContent = '';
@@ -1594,6 +1707,18 @@ function selectFloor(flId, flName, lvl, feat, bName, campusLabel, autoRoomId) {
    ROOM LIST & SELECTION
 ═══════════════════════════════════════ */
 var ROOM_TYPES = { classroom:'📚 Phòng học', lab:'🔬 Thực hành / Lab', wc:'🚻 Nhà vệ sinh', office:'💼 Văn phòng' };
+window.activeSearchRoomFilter = null;
+
+function getRoomMarkerBaseStyle(fid) {
+  var flt = window.activeSearchRoomFilter;
+  if (flt && flt.roomIds) {
+    if (flt.roomIds[String(fid)]) {
+      return { radius:9, color:'#14532d', fillColor:'#22c55e', fillOpacity:0.98, weight:2.5 };
+    }
+    return { radius:5, color:'#94a3b8', fillColor:'#cbd5e1', fillOpacity:0.42, weight:1.2 };
+  }
+  return { radius:7, color:'#9d174d', fillColor:'#f9a8d4', fillOpacity:0.92, weight:1.5 };
+}
 
 function selectRoom(fid, p, flName, bName, campusLabel) {
   highlightRoomItem(fid);
@@ -1601,14 +1726,14 @@ function selectRoom(fid, p, flName, bName, campusLabel) {
     activeRoomLayer.eachLayer(function(lyr) {
       var rId = lyr.feature.id || lyr.feature.properties.pk;
       if (String(rId) === String(fid)) {
-        lyr.setStyle({ radius:8, color:'#000000', fillColor:'#f43f5e', fillOpacity:1, weight:3 });
+        lyr.setStyle({ radius:10, color:'#000000', fillColor:'#f43f5e', fillOpacity:1, weight:3 });
         if (lyr.bringToFront) lyr.bringToFront();
         if (lyr._path) { lyr._path.focus && lyr._path.focus(); }
         lyr.openTooltip();
         try { map.panTo(lyr.getLatLng(), { animate:true }); } catch(e){}
       } else {
-        lyr.setStyle({ radius:7, color:'#9d174d', fillColor:'#f9a8d4', fillOpacity:0.92, weight:1.5 });
-        lyr.closeTooltip();
+        lyr.setStyle(getRoomMarkerBaseStyle(rId));
+        if (!lyr._hasPermanentPin) lyr.closeTooltip();
       }
     });
   }
@@ -1625,17 +1750,45 @@ function renderRoomList(geojson, flId, flName, bName, campusLabel) {
     clearRoomLayer(); return;
   }
 
-  // Vẽ phòng lên map
+  var flt = window.activeSearchRoomFilter;
+  var hasFilter = Boolean(flt && flt.roomIds);
+  var matchedFeats = hasFilter
+    ? feats.filter(function(f){ return Boolean(flt.roomIds[String(f.id || f.properties.pk)]); })
+    : [];
+  var usePermanentBadges = hasFilter && matchedFeats.length > 0 && matchedFeats.length <= 10;
+
+  // Vẽ phòng lên map (phân biệt rõ Xanh lá = Phòng trống khớp tìm kiếm vs Xám mờ = Phòng bận / khác tiêu chí)
   clearRoomLayer();
   activeRoomLayer = L.geoJSON(geojson, {
     pointToLayer: function(f, latlng) {
-      return L.circleMarker(latlng, { radius:7, color:'#9d174d', fillColor:'#f9a8d4', fillOpacity:0.92, weight:1.5 });
+      var fid = f.id || f.properties.pk;
+      return L.circleMarker(latlng, getRoomMarkerBaseStyle(fid));
     },
     onEachFeature: function(f, lyr) {
       var p   = f.properties;
       var fid = f.id || p.pk;
-      lyr.bindTooltip('<b>'+(p.name||'')+'</b><br><small>'+(ROOM_TYPES[p.room_type]||p.room_type||'')+'</small>',
-        { permanent:false, direction:'top' });
+      var isMatched = hasFilter && Boolean(flt.roomIds[String(fid)]);
+      if (hasFilter) {
+        if (isMatched) {
+          if (usePermanentBadges) {
+            lyr._hasPermanentPin = true;
+            lyr.bindTooltip('✅ ' + (p.name || ''), {
+              permanent: true, direction: 'top', offset: [0, -8], className: 'free-pin-tooltip'
+            });
+          } else {
+            var mNote = (flt.notesByRoom && flt.notesByRoom[String(fid)]) || 'Phòng trống thỏa điều kiện';
+            lyr.bindTooltip('<b>✅ '+(p.name||'')+'</b><br><small>'+mNote+'</small>', { permanent:false, direction:'top' });
+          }
+        } else {
+          lyr.bindTooltip(
+            '<b>'+(p.name||'')+'</b><br><small style="color:#64748b">'+(ROOM_TYPES[p.room_type]||p.room_type||'')+' · Đang có lớp hoặc khác tiêu chí lọc</small>',
+            { permanent:false, direction:'top' }
+          );
+        }
+      } else {
+        lyr.bindTooltip('<b>'+(p.name||'')+'</b><br><small>'+(ROOM_TYPES[p.room_type]||p.room_type||'')+'</small>',
+          { permanent:false, direction:'top' });
+      }
       lyr.on('click', function(e) {
         L.DomEvent.stopPropagation(e);
         selectRoom(fid, p, flName, bName, campusLabel);
@@ -1643,17 +1796,89 @@ function renderRoomList(geojson, flId, flName, bName, campusLabel) {
     }
   }).addTo(map);
 
+  if (hasFilter) {
+    activeRoomLayer.eachLayer(function(lyr) {
+      var fid = lyr.feature.id || lyr.feature.properties.pk;
+      if (flt.roomIds[String(fid)] && lyr.bringToFront) lyr.bringToFront();
+    });
+  }
+
+  // Nếu đang trong chế độ lọc phòng trống từ thanh tìm kiếm: hiển thị Banner điều khiển trực quan
+  var orderedFeats = feats.slice();
+  if (hasFilter) {
+    var onlyMatched = Boolean(flt.onlyMatchedInList);
+    var canReturnFreeList = Boolean(typeof window.reopenLastSearchResults === 'function' && window.hasSavedFreeRoomSearch && window.hasSavedFreeRoomSearch());
+    var banner = document.createElement('div');
+    banner.className = 'room-filter-banner';
+    banner.innerHTML =
+      (canReturnFreeList
+        ? '<button type="button" class="rfb-back-results">← Quay về DS phòng trống (Tầng / Tòa khác)</button>'
+        : '') +
+      '<div class="rfb-top">' +
+        '<span>🎯 Lọc tầng này: ' + matchedFeats.length + '/' + feats.length + ' phòng phù hợp</span>' +
+        '<button type="button" class="rfb-clear" title="Xem chế độ bình thường">✕ Bỏ lọc</button>' +
+      '</div>' +
+      '<div class="rfb-legend">' +
+        '<span><i class="rfb-dot-green"></i> Phòng trống phù hợp (' + matchedFeats.length + ')</span>' +
+        '<span><i class="rfb-dot-grey"></i> Đang bận / Khác (' + (feats.length - matchedFeats.length) + ')</span>' +
+      '</div>' +
+      '<div class="rfb-tabs">' +
+        '<button type="button" class="rfb-tab' + (onlyMatched ? ' active' : '') + '" data-mode="matched">Chỉ phòng trống (' + matchedFeats.length + ')</button>' +
+        '<button type="button" class="rfb-tab' + (!onlyMatched ? ' active' : '') + '" data-mode="all">Hiện cả tầng (' + feats.length + ')</button>' +
+      '</div>';
+
+    var backResBtn = banner.querySelector('.rfb-back-results');
+    if (backResBtn) {
+      backResBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        window.reopenLastSearchResults();
+      });
+    }
+    banner.querySelector('.rfb-clear').addEventListener('click', function() {
+      window.activeSearchRoomFilter = null;
+      var oldBpBtn = document.querySelector('#floor-list .rfb-back-results');
+      if (oldBpBtn) oldBpBtn.remove();
+      renderRoomList(geojson, flId, flName, bName, campusLabel);
+    });
+    banner.querySelectorAll('.rfb-tab').forEach(function(tabBtn) {
+      tabBtn.addEventListener('click', function() {
+        flt.onlyMatchedInList = (tabBtn.dataset.mode === 'matched');
+        renderRoomList(geojson, flId, flName, bName, campusLabel);
+      });
+    });
+    rl.appendChild(banner);
+
+    if (onlyMatched && matchedFeats.length > 0) {
+      orderedFeats = matchedFeats;
+    } else {
+      orderedFeats.sort(function(a, b) {
+        var am = flt.roomIds[String(a.id || a.properties.pk)] ? 0 : 1;
+        var bm = flt.roomIds[String(b.id || b.properties.pk)] ? 0 : 1;
+        return am - bm;
+      });
+    }
+  }
+
   // Sidebar list
-  feats.forEach(function(f) {
+  orderedFeats.forEach(function(f) {
     var p   = f.properties;
     var fid = f.id || p.pk;
+    var isMatched = hasFilter && Boolean(flt.roomIds[String(fid)]);
     var item = document.createElement('div');
-    item.className = 'room-item';
+    item.className = 'room-item' + (hasFilter ? (isMatched ? ' matched-free' : ' dimmed-other') : '');
     item.dataset.roomId = fid;
+    var statusSub = '';
+    if (hasFilter) {
+      var noteTxt = (flt.notesByRoom && flt.notesByRoom[String(fid)]) || '';
+      statusSub = isMatched
+        ? '<div style="font-size:10.5px;color:#15803d;margin-top:2px;font-weight:600;">' + (noteTxt || '✅ Phòng trống thỏa điều kiện') + '</div>'
+        : '<div style="font-size:10.5px;color:#64748b;margin-top:2px;">⚪ Đang có lớp hoặc khác tiêu chí lọc</div>';
+    }
     item.innerHTML =
       '<div class="room-dot"></div>' +
-      '<div><div class="room-title">'+(p.name||'Phòng')+'</div>' +
-      '<div class="room-type-label">'+(ROOM_TYPES[p.room_type]||p.room_type||'')+'</div></div>';
+      '<div style="flex:1;min-width:0;"><div class="room-title">'+(p.name||'Phòng')+'</div>' +
+      '<div class="room-type-label">'+(ROOM_TYPES[p.room_type]||p.room_type||'')+'</div>' +
+      statusSub + '</div>';
 
     item.addEventListener('click', function() {
       selectRoom(fid, p, flName, bName, campusLabel);
@@ -1677,8 +1902,9 @@ document.getElementById('rdp-back').addEventListener('click', function(){
   showPanel('floor-panel');
   if (activeRoomLayer) {
     activeRoomLayer.eachLayer(function(lyr) {
-      lyr.setStyle({ radius:7, color:'#9d174d', fillColor:'#f9a8d4', fillOpacity:0.92, weight:1.5 });
-      lyr.closeTooltip();
+      var rId = lyr.feature.id || lyr.feature.properties.pk;
+      lyr.setStyle(getRoomMarkerBaseStyle(rId));
+      if (!lyr._hasPermanentPin) lyr.closeTooltip();
     });
   }
 });
@@ -1847,6 +2073,7 @@ var buildings = L.geoJSON(buildingData, {
     lyr.bindTooltip('<b>'+(p.name||'')+'</b>', { sticky:true, direction:'top' });
     lyr.on('click', function(e) {
       L.DomEvent.stopPropagation(e);
+      window.activeSearchRoomFilter = null;
       openBuildingPanel(bId, p.name, p.campus, f, [p.image_1, p.image_2, p.image_3]);
     });
   }
@@ -1982,10 +2209,85 @@ map.on('click', function() {
     }
   }
 
+  var SUGGESTION_GROUPS = [
+    {
+      title: '🎓 Học tập & Vi khí hậu theo giờ',
+      items: [
+        'phòng học thoáng mát buổi chiều',
+        'phòng học có khí hậu nóng vào lúc 2 giờ chiều',
+        'phòng học không nóng tiết 7-9',
+        'nhà vệ sinh gần căn tin'
+      ]
+    },
+    {
+      title: '🌿 Không gian xanh & Đời sống sinh viên',
+      items: [
+        'bãi xe mát buổi trưa',
+        'chỗ nghỉ trưa mát mẻ gần tòa A',
+        'khu vực có bóng mát gần căn tin',
+        'cây cần cắt tỉa gần tòa nhà'
+      ]
+    },
+    {
+      title: '📅 Giao thoa Lịch học & Quy hoạch GIS',
+      items: [
+        'lớp đang học ở phòng nóng buổi chiều',
+        'phòng học trống thoáng mát buổi chiều',
+        'tòa nhà xa mảng xanh nhất',
+        'khu vực cần bổ sung cây xanh'
+      ]
+    }
+  ];
+
+  function renderZeroQuerySuggestions() {
+    if (input.value.trim().length > 0) return;
+    var sHtml = '<div style="padding:8px 12px 4px;font-size:10.5px;font-weight:700;color:#5c7468;border-bottom:1px solid #e8f4ed;background:#f7fbf8;">💡 Gợi ý tra cứu thông minh (Bấm để thử nhanh)</div>';
+    SUGGESTION_GROUPS.forEach(function (grp) {
+      sHtml += '<div class="sr-group-label" style="position:static;">' + escHtml(grp.title) + '</div>';
+      sHtml += '<div style="padding:6px 12px 8px;display:flex;flex-wrap:wrap;gap:5px;">';
+      grp.items.forEach(function (qText) {
+        sHtml += '<button type="button" class="sr-suggest-pill" data-q="' + escHtml(qText) + '" style="background:#f8fafc;border:1px solid #cde5d6;color:#0b3d2e;font-size:11.5px;padding:4px 9px;border-radius:999px;cursor:pointer;text-align:left;transition:all .15s;">' + escHtml(qText) + '</button>';
+      });
+      sHtml += '</div>';
+    });
+    results.innerHTML = sHtml;
+    results.classList.add('open');
+    results.querySelectorAll('.sr-suggest-pill').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var q = btn.dataset.q;
+        input.value = q;
+        clearBtn.style.display = 'block';
+        results.innerHTML = '<div class="sr-loading">🔍 Đang phân tích dữ liệu không gian…</div>';
+        results.classList.add('open');
+        doSearch(q);
+      });
+    });
+  }
+
+  var lastFreeRoomFilter = null;
+  var lastSearchPayload  = null;
+
+  input.addEventListener('focus', function () {
+    var curQ = input.value.trim();
+    if (curQ.length === 0) {
+      renderZeroQuerySuggestions();
+    } else if (!results.classList.contains('open') && lastSearchPayload && lastSearchPayload.query === curQ) {
+      renderResults(
+        lastSearchPayload.results || [],
+        lastSearchPayload.hint || '',
+        lastSearchPayload.freeRoomsGroup || null,
+        lastSearchPayload.highlightPolygons || null
+      );
+      results.classList.add('open');
+    }
+  });
+
   input.addEventListener('input', function () {
     var q = input.value.trim();
     clearBtn.style.display = q ? 'block' : 'none';
     clearTimeout(timer);
+    if (q.length === 0) { renderZeroQuerySuggestions(); return; }
     if (q.length < 2) { closeResults(); return; }
     results.innerHTML = '<div class="sr-loading">🔍 Đang tìm kiếm…</div>';
     results.classList.add('open');
@@ -2065,6 +2367,9 @@ map.on('click', function() {
   function resetAllSearchAndMap() {
     input.value = '';
     clearBtn.style.display = 'none';
+    window.activeSearchRoomFilter = null;
+    lastFreeRoomFilter = null;
+    lastSearchPayload = null;
     closeResults();
     removeGreenDensityLegend();
     if (window.activeShadeCircle) {
@@ -2105,12 +2410,62 @@ map.on('click', function() {
     if (!document.getElementById('search-section').contains(e.target)) closeResults();
   });
 
+  window.hasSavedFreeRoomSearch = function () {
+    return Boolean(lastSearchPayload && lastSearchPayload.freeRoomsGroup && lastSearchPayload.freeRoomsGroup.total_free > 0);
+  };
+
+  window.clearSavedSearchPayload = function () {
+    lastSearchPayload = null;
+  };
+
+  window.reopenLastSearchResults = function () {
+    if (!lastSearchPayload) return;
+    clearFloorLayer();
+    clearRoomLayer();
+    selBuildingId = null;
+    selFloorId = null;
+    showPanel('browse-panel');
+    closeDetail();
+    var cs = document.getElementById('campus-select');
+    if (lastSearchPayload.campusId !== undefined && cs && cs.value !== String(lastSearchPayload.campusId)) {
+      cs.value = String(lastSearchPayload.campusId);
+      syncCampusMapView(cs.value);
+    }
+    var targetPk = (cs && cs.value) ? cs.value : selCampusPk;
+    var bounds = targetPk ? campusBoundsMap[targetPk] : null;
+    if (!bounds || !bounds.isValid()) {
+      bounds = (campusLayerRef && campusLayerRef.getBounds().isValid()) ? campusLayerRef.getBounds() : null;
+    }
+    if (bounds && bounds.isValid()) {
+      map.flyToBounds(bounds, { padding: [60, 60], maxZoom: 19, duration: 0.85 });
+    }
+    if (lastSearchPayload.query) {
+      input.value = lastSearchPayload.query;
+      clearBtn.style.display = 'block';
+    }
+    renderResults(
+      lastSearchPayload.results || [],
+      lastSearchPayload.hint || '',
+      lastSearchPayload.freeRoomsGroup || null,
+      lastSearchPayload.highlightPolygons || null
+    );
+    results.classList.add('open');
+    results.scrollTop = 0;
+  };
+
   /* Phím tắt: Enter → chọn kết quả đầu tiên */
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && lastItems.length) {
       e.preventDefault();
+      window.activeSearchRoomFilter = (lastItems[0].type === 'free_room' && lastFreeRoomFilter) ? {
+        roomIds: lastFreeRoomFilter.roomIds,
+        notesByRoom: lastFreeRoomFilter.notesByRoom,
+        onlyMatchedInList: true
+      } : null;
       closeResults();
-      input.value = lastItems[0].name;
+      if (lastItems[0].type !== 'free_room') {
+        input.value = lastItems[0].name;
+      }
       clearBtn.style.display = 'block';
       navigateTo(lastItems[0]);
     }
@@ -2131,7 +2486,17 @@ map.on('click', function() {
     }
     fetch(url)
       .then(function (r) { return r.json(); })
-      .then(function (data) { renderResults(data.results || [], data.hint || '', data.free_rooms_group || null, data.highlight_polygons || null); })
+      .then(function (data) {
+        lastSearchPayload = {
+          query: q,
+          campusId: campusId || '',
+          results: data.results || [],
+          hint: data.hint || '',
+          freeRoomsGroup: data.free_rooms_group || null,
+          highlightPolygons: data.highlight_polygons || null
+        };
+        renderResults(data.results || [], data.hint || '', data.free_rooms_group || null, data.highlight_polygons || null);
+      })
       .catch(function () {
         results.innerHTML = '<div class="sr-empty">Không kết nối được. Thử lại sau.</div>';
       });
@@ -2225,9 +2590,15 @@ map.on('click', function() {
     lastItems = items;
 
     if (!items.length && !freeRoomsGroup && (!highlightPolygons || !highlightPolygons.length)) {
+      var emptyHintHtml = hint
+        ? '<div style="padding:8px 12px 2px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span style="display:inline-flex;align-items:center;gap:4px;background:#eef7f1;border:1.5px solid #2f9e63;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;color:#14532d;">✨ ' + escHtml(hint) + '</span>' +
+          '</div>'
+        : '';
       results.innerHTML =
+        emptyHintHtml +
         '<div class="sr-empty">🔎 Không tìm thấy kết quả nào.<br>' +
-        '<small style="color:#9ecbb2">Thử: "lớp 15cntt3", "phòng A507", "mật độ phủ xanh cao"</small></div>' +
+        '<small style="color:#9ecbb2">Thử: "phòng học thoáng mát buổi chiều", "bãi xe râm buổi trưa", "wc gần căn tin"</small></div>' +
         '<button type="button" class="sr-reset-btn" id="sr-btn-reset-empty">✕ Đặt lại bản đồ / Thoát</button>';
       var btnRe = document.getElementById('sr-btn-reset-empty');
       if (btnRe) btnRe.addEventListener('click', resetAllSearchAndMap);
@@ -2246,24 +2617,44 @@ map.on('click', function() {
     }
 
     /* Hiển thị nhóm phòng trống theo tòa & tầng (Free room finder) */
+    var pendingFreeRoomFilter = null;
     if (freeRoomsGroup && freeRoomsGroup.total_free > 0) {
+      var freeRoomIdMap = {};
+      var freeRoomNotes = {};
+      (freeRoomsGroup.free_rooms || []).forEach(function (fr) {
+        freeRoomIdMap[String(fr.room_id)] = true;
+      });
+      items.forEach(function (it) {
+        if (it.type === 'free_room' && it.env_note) {
+          freeRoomNotes[String(it.id)] = it.env_note;
+        }
+      });
+      pendingFreeRoomFilter = {
+        roomIds: freeRoomIdMap,
+        notesByRoom: freeRoomNotes,
+        onlyMatchedInList: true
+      };
+      lastFreeRoomFilter = pendingFreeRoomFilter;
+
       var freeLabel = freeRoomsGroup.room_label || 'phòng trống';
       html += '<div style="background:#f0fdf4;border:1.5px solid #86efac;border-radius:12px;padding:10px 12px;margin:8px 12px 10px;">' +
         '<div style="font-size:12px;font-weight:700;color:#14532d;margin-bottom:4px;">' +
           '🏢 ' + freeRoomsGroup.total_free + ' ' + escHtml(freeLabel) + ' · ' + escHtml(freeRoomsGroup.session_label) + ' (' + escHtml(freeRoomsGroup.day_label) + ')' +
         '</div>' +
-        '<div style="font-size:11px;color:#166534;margin-bottom:8px;">Bấm chọn tầng để chuyển xem phòng trống trên bản đồ:</div>' +
+        '<div style="font-size:11px;color:#166534;margin-bottom:8px;">Bấm chọn tầng để tô nổi bật các phòng trống trên bản đồ:</div>' +
         '<div style="display:flex;flex-wrap:wrap;gap:5px;">';
       (freeRoomsGroup.buildings || []).forEach(function (b) {
         (b.floors || []).forEach(function (fl) {
           if (fl.rooms && fl.rooms.length > 0) {
-            html += '<button type="button" class="sr-free-floor-btn" data-bld="' + b.building_id + '" data-fl="' + fl.floor_id + '" data-campus="' + (b.campus_pk || '') + '" style="background:#ffffff;border:1px solid #86efac;color:#166534;font-size:11px;font-weight:600;padding:4px 8px;border-radius:8px;cursor:pointer;transition:all .15s;">' +
+            html += '<button type="button" class="sr-free-floor-btn" data-bld="' + b.building_id + '" data-bld-name="' + escHtml(b.building_name || '') + '" data-fl="' + fl.floor_id + '" data-campus="' + (b.campus_pk || '') + '" style="background:#ffffff;border:1px solid #86efac;color:#166534;font-size:11px;font-weight:600;padding:4px 8px;border-radius:8px;cursor:pointer;transition:all .15s;">' +
               escHtml(b.building_name) + ' · ' + escHtml(fl.floor_name) + ' (' + fl.rooms.length + ')' +
               '</button>';
           }
         });
       });
       html += '</div></div>';
+    } else {
+      window.activeSearchRoomFilter = null;
     }
 
     /* Nhóm kết quả theo type — thứ tự hiển thị ưu tiên theo độ liên quan thực tế */
@@ -2295,8 +2686,9 @@ map.on('click', function() {
           extra = '<span style="display:inline-block;margin-left:5px;font-size:9px;background:#fff7ed;color:#c2410c;border-radius:999px;padding:1px 6px;font-weight:700;">📐 ' + escHtml(it.floor_name) + '</span>';
         }
         var badgeText = it.label || TYPE_LABELS[it.type] || it.type;
+        var arrIdx = items.indexOf(it);
         html +=
-          '<div class="sr-item" data-idx="' + it.id + '" data-type="' + it.type + '">' +
+          '<div class="sr-item" data-arr-idx="' + arrIdx + '" data-idx="' + it.id + '" data-type="' + it.type + '">' +
           '<span class="sr-icon">' + it.icon + '</span>' +
           '<div style="flex:1;min-width:0;">' +
             '<div class="sr-name" style="display:flex;align-items:center;flex-wrap:wrap;gap:3px;">' +
@@ -2319,8 +2711,15 @@ map.on('click', function() {
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         var bldId = parseInt(btn.dataset.bld, 10);
+        var bldName = btn.dataset.bldName || '';
         var flId = parseInt(btn.dataset.fl, 10);
         var campusPk = btn.dataset.campus;
+        window.activeSearchRoomFilter = pendingFreeRoomFilter ? {
+          roomIds: pendingFreeRoomFilter.roomIds,
+          notesByRoom: pendingFreeRoomFilter.notesByRoom,
+          onlyMatchedInList: true
+        } : null;
+        closeResults();
         if (campusPk) {
           var cs = document.getElementById('campus-select');
           if (cs && cs.querySelector('option[value="'+campusPk+'"]')) {
@@ -2332,19 +2731,32 @@ map.on('click', function() {
         buildingData.features && buildingData.features.forEach(function (f) {
           if (String(f.id || f.properties.pk) === String(bldId)) bFeat = f;
         });
-        openBuildingPanel(bldId, '', campusPk, bFeat, [], flId, null);
+        var finalBName = bldName || (bFeat && bFeat.properties && bFeat.properties.name) || 'Tòa nhà';
+        openBuildingPanel(bldId, finalBName, campusPk, bFeat, [], flId, null);
       });
     });
 
     /* Bind click */
     results.querySelectorAll('.sr-item').forEach(function (el) {
+      var arrIdx = parseInt(el.dataset.arrIdx, 10);
       var type = el.dataset.type;
       var idx  = parseInt(el.dataset.idx, 10);
-      var it   = items.find(function (i) { return i.id === idx && i.type === type; });
+      var it   = (!isNaN(arrIdx) && items[arrIdx]) ? items[arrIdx] : items.find(function (i) { return i.id === idx && i.type === type; });
       if (!it) return;
       el.addEventListener('click', function () {
+        if (it.type === 'free_room' && pendingFreeRoomFilter) {
+          window.activeSearchRoomFilter = {
+            roomIds: pendingFreeRoomFilter.roomIds,
+            notesByRoom: pendingFreeRoomFilter.notesByRoom,
+            onlyMatchedInList: true
+          };
+        } else {
+          window.activeSearchRoomFilter = null;
+        }
         closeResults();
-        input.value = it.name;
+        if (it.type !== 'free_room') {
+          input.value = it.name;
+        }
         clearBtn.style.display = 'block';
         navigateTo(it);
       });
@@ -2359,6 +2771,7 @@ map.on('click', function() {
         break;
       case 'building':
         if (it.campus) parts.push('🏫 ' + it.campus);
+        if (it.env_note) parts.push(it.env_note);
         break;
       case 'floor':
         if (it.building_name) parts.push('🏢 ' + it.building_name);
@@ -2378,10 +2791,12 @@ map.on('click', function() {
       case 'parking':
         if (it.capacity) parts.push('🔢 ' + it.capacity + ' xe');
         if (it.campus) parts.push('🏫 ' + it.campus);
+        if (it.env_note) parts.push(it.env_note);
         break;
       case 'tree':
         if (it.health) parts.push(it.health);
         if (it.campus) parts.push('🏫 ' + it.campus);
+        if (it.env_note) parts.push(it.env_note);
         break;
       case 'free_room':
         if (it.room_type_label || it.room_type) parts.push(it.room_type_label || it.room_type);
@@ -2413,6 +2828,7 @@ map.on('click', function() {
         }
         if (it.location_status === 'mapped') {
           parts.push('📍 Phòng ' + (it.room_code || '—') + (it.building_name ? ' · ' + it.building_name : ''));
+          if (it.climate_note) parts.push(it.climate_note);
         } else if (it.location_status === 'online' || it.is_online) {
           parts.push('🌐 Học trực tuyến (Teams / LMS)');
         } else {
