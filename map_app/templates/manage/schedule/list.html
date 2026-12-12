@@ -1,0 +1,76 @@
+{% extends "manage/base.html" %}
+{% block title %}Thời khóa biểu{% endblock %}
+{% block heading %}Quản lý Thời khóa biểu{% endblock %}
+{% block subtitle %}{{ total_classes }} lớp học · {{ page_obj.paginator.count }} đợt nhập Excel{% endblock %}
+
+{% block content %}
+<div class="toolbar">
+    <form class="search filter-bar" method="get">
+        <select class="form-select" name="campus">
+            <option value="">Tất cả cơ sở</option>
+            {% for c in campuses %}
+            <option value="{{ c.pk }}" {% if selected_campus == c.pk|stringformat:"s" %}selected{% endif %}>{{ c.name }}</option>
+            {% endfor %}
+        </select>
+        <button class="btn btn-ghost" type="submit">Lọc</button>
+        {% if selected_campus %}
+        <a class="btn btn-line" href="{% url 'portal_schedule_list' %}">Xóa lọc</a>
+        {% endif %}
+    </form>
+    {% if can_import %}
+    <a class="btn btn-primary" href="{% url 'portal_schedule_import' %}">📥 Nhập TKB từ Excel</a>
+    {% endif %}
+</div>
+
+<div class="table-card table-wrap">
+    {% if page_obj.object_list %}
+    <table>
+        <thead>
+            <tr>
+                <th>Cơ sở</th>
+                <th>Tên file nguồn</th>
+                <th>Sheet</th>
+                <th>Học kỳ / Năm học</th>
+                <th>Số dòng lịch</th>
+                <th>Người nhập</th>
+                <th>Thời điểm nhập</th>
+                <th>Thao tác</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for b in page_obj.object_list %}
+            <tr>
+                <td><strong>{{ b.campus.name|default:b.campus_name }}</strong></td>
+                <td><code>{{ b.source_filename }}</code></td>
+                <td><span class="badge" style="background:#eef7f1;color:#14532d;padding:2px 8px;border-radius:6px;font-size:12px;">{{ b.sheet_name }}</span></td>
+                <td>{{ b.semester_label|default:"—" }}</td>
+                <td><strong style="color:#15803d;">{{ b.row_count }}</strong> lớp</td>
+                <td>{{ b.imported_by_name|default:b.imported_by.username }}</td>
+                <td>{{ b.imported_at|date:"d/m/Y H:i" }}</td>
+                <td>
+                    <div class="actions">
+                        <a class="btn btn-ghost" href="{% url 'portal_schedule_detail' b.pk %}">Xem chi tiết</a>
+                        {% if can_delete %}
+                        <a class="btn btn-danger" href="{% url 'portal_schedule_delete' b.pk %}">Xóa</a>
+                        {% endif %}
+                    </div>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% include "manage/_pager.html" %}
+    {% else %}
+    <div class="empty-state" style="padding:48px 24px;text-align:center;">
+        <div style="font-size:40px;margin-bottom:12px;">📅</div>
+        <p style="font-size:15px;font-weight:600;color:#0b3d2e;margin-bottom:6px;">Chưa có dữ liệu Thời khóa biểu nào</p>
+        <p style="color:#5c7468;font-size:13px;max-width:480px;margin:0 auto 16px;">
+            Hãy tải file Excel thời khóa biểu chuẩn của trường (.xlsx) lên để hệ thống tự động nhận diện lịch học và đồng bộ lên bản đồ.
+        </p>
+        {% if can_import %}
+        <a class="btn btn-primary" href="{% url 'portal_schedule_import' %}">📥 Nhập file Excel ngay</a>
+        {% endif %}
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

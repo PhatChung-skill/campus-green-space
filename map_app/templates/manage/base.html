@@ -47,6 +47,12 @@
                 {% if nav_perms.tree %}<a href="{% url 'portal_entity_list' 'cay-xanh' %}" class="{% if entity == 'cay-xanh' %}is-active{% endif %}">Cây xanh</a>{% endif %}
             </div>
             {% endif %}
+            {% if nav_perms.schedule %}
+            <div class="nav-group">
+                <p class="nav-label">Đào tạo</p>
+                <a href="{% url 'portal_schedule_list' %}" class="{% if 'schedule' in request.resolver_match.url_name %}is-active{% endif %}">Thời khóa biểu</a>
+            </div>
+            {% endif %}
         </nav>
     </aside>
     <div class="nav-overlay" hidden></div>

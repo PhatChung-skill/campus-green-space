@@ -1,0 +1,94 @@
+{% extends "manage/base.html" %}
+{% block title %}Nhập Thời khóa biểu từ Excel{% endblock %}
+{% block heading %}Nhập Thời khóa biểu từ Excel{% endblock %}
+{% block subtitle %}Tải tệp .xlsx chuẩn của trường HCMUNRE để đồng bộ lịch học lên Bản đồ WebGIS{% endblock %}
+
+{% block content %}
+<div style="max-width: 860px; margin: 0 auto;">
+    <form method="post" enctype="multipart/form-data" class="form-card" style="padding: 24px; border-radius: 14px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
+        {% csrf_token %}
+
+        <div style="margin-bottom: 20px;">
+            <label style="display: block; font-weight: 600; margin-bottom: 8px; color: #0b3d2e;">
+                1. Chọn tệp Excel Thời khóa biểu (.xlsx) <span style="color: #dc2626;">*</span>
+            </label>
+            <input class="form-control" type="file" name="excel_file" accept=".xlsx, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required style="padding: 10px; width: 100%; border: 1.5px dashed #2f9e63; border-radius: 10px; background: #f7fbf8;">
+            <small style="color: #5c7468; display: block; margin-top: 6px;">
+                Định dạng tệp: <strong>.xlsx</strong> (tối đa 5 MB). File mẫu có thể chứa các sheet: <code>Lớp</code> hoặc <code>TKB</code>.
+            </small>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px;">
+            <div>
+                <label style="display: block; font-weight: 600; margin-bottom: 8px; color: #0b3d2e;">
+                    2. Cơ sở áp dụng <span style="color: #dc2626;">*</span>
+                </label>
+                <select class="form-select" name="campus_id" style="width: 100%; padding: 10px; border-radius: 10px; border: 1.5px solid #cde5d6;">
+                    <option value="">-- Tự động nhận diện theo tiêu đề file --</option>
+                    {% for c in campuses %}
+                    <option value="{{ c.pk }}">{{ c.name }}</option>
+                    {% endfor %}
+                </select>
+                <small style="color: #5c7468; display: block; margin-top: 6px;">
+                    Ví dụ tiêu đề: <em>"Địa điểm: Trụ sở - 236B Lê Văn Sỹ"</em> sẽ tự map vào cơ sở Lê Văn Sỹ.
+                </small>
+            </div>
+
+            <div>
+                <label style="display: block; font-weight: 600; margin-bottom: 8px; color: #0b3d2e;">
+                    3. Sheet cần đọc (Tùy chọn)
+                </label>
+                <input class="form-control" type="text" name="sheet_name" placeholder="Mặc định: tự ưu tiên sheet Lớp hoặc TKB" style="width: 100%; padding: 10px; border-radius: 10px; border: 1.5px solid #cde5d6;">
+                <small style="color: #5c7468; display: block; margin-top: 6px;">
+                    Để trống nếu muốn hệ thống tự động tìm sheet chứa dữ liệu thời khóa biểu.
+                </small>
+            </div>
+        </div>
+
+        <div style="margin-bottom: 24px; padding: 16px; background: #f8fafc; border: 1.5px solid #e2e8f0; border-radius: 12px;">
+            <div style="font-weight: 700; color: #1e293b; margin-bottom: 10px; font-size: 14px;">
+                🔄 Chế độ cập nhật dữ liệu:
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+                <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; color: #1e293b; font-size: 13.5px;">
+                    <input type="radio" name="replace_existing" value="1" checked style="width: 18px; height: 18px; accent-color: #16a34a; margin-top: 2px;">
+                    <div>
+                        <span style="font-weight: 600; color: #166534;">Ghi đè thời khóa biểu cũ của cơ sở này</span>
+                        <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
+                            Xóa toàn bộ các đợt nhập TKB trước đó của cơ sở được chọn để thay thế bằng file mới (khuyên dùng khi nhập TKB học kỳ mới).
+                        </div>
+                    </div>
+                </label>
+                <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; color: #1e293b; font-size: 13.5px;">
+                    <input type="radio" name="replace_existing" value="0" style="width: 18px; height: 18px; accent-color: #16a34a; margin-top: 2px;">
+                    <div>
+                        <span style="font-weight: 600; color: #0369a1;">Giữ lại TKB cũ và ghép thêm đợt này vào</span>
+                        <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
+                            Bảo lưu toàn bộ lịch học hiện có, chỉ thêm các lớp từ file mới (dùng khi bạn có nhiều file TKB cho từng khóa như K12, K15 hoặc nhiều giai đoạn học khác nhau).
+                        </div>
+                    </div>
+                </label>
+            </div>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; border-top: 1px solid #e5e7eb; padding-top: 18px;">
+            <a class="btn btn-line" href="{% url 'portal_schedule_list' %}">← Quay lại danh sách</a>
+            <button class="btn btn-primary" type="submit" style="padding: 10px 24px; font-weight: 600; font-size: 14px;">
+                🚀 Bắt đầu nhập dữ liệu
+            </button>
+        </div>
+    </form>
+
+    <div style="margin-top: 24px; padding: 20px; background: #fff; border-radius: 12px; border: 1px solid #e5e7eb;">
+        <h3 style="font-size: 14px; font-weight: 700; color: #0b3d2e; text-transform: uppercase; margin-bottom: 10px; letter-spacing: 0.05em;">
+            💡 Ràng buộc toàn vẹn &amp; Khớp nối bản đồ WebGIS
+        </h3>
+        <ul style="color: #374151; font-size: 13px; line-height: 1.7; padding-left: 20px; margin: 0;">
+            <li><strong>Khớp phòng thông minh:</strong> Mã phòng như <code>A302-3</code> sẽ tự động được chuẩn hóa và nhận diện cả <code>A302</code>, <code>A303</code> và phòng ghép.</li>
+            <li><strong>Lớp trực tuyến:</strong> Ký hiệu <code>online</code> hoặc <code>Online</code> được tự nhận diện và đánh dấu học qua mạng, không yêu cầu phòng vật lý.</li>
+            <li><strong>Phòng chưa số hóa:</strong> Các lớp học có phòng chưa vẽ trên bản đồ vẫn được lưu và tra cứu bình thường (hệ thống sẽ hiển thị cảnh báo nhẹ màu cam và không gây crash).</li>
+            <li><strong>Độc lập dữ liệu:</strong> Lịch học được lưu độc lập với lớp hình học phòng. Việc chỉnh sửa hay xóa phòng trên bản đồ hoàn toàn không làm mất dữ liệu lịch học.</li>
+        </ul>
+    </div>
+</div>
+{% endblock %}

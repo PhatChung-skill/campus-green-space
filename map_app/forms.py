@@ -556,6 +556,9 @@ ROLE_CHECKBOX_FIELDS = [
     "can_change_tree",
     "can_delete_tree",
     "can_manage_feedback",
+    "can_view_schedule",
+    "can_import_schedule",
+    "can_delete_schedule",
 ]
 
 

@@ -40,7 +40,12 @@ from .forms import (
     UserCreateForm,
     UserUpdateForm,
 )
-from .models import Building, Campus, FeedbackMessage, FeedbackReaction, FeedbackThread, Floor, GreenArea, HomepageBlock, ParkingArea, PasswordResetOTP, PendingEmailRegistration, Role, Room, Tree, UserProfile
+from .models import (
+    Building, Campus, ClassSchedule, FeedbackMessage, FeedbackReaction, FeedbackThread,
+    Floor, GreenArea, HomepageBlock, ParkingArea, PasswordResetOTP,
+    PendingEmailRegistration, Role, Room, ScheduleImport, Tree, UserProfile,
+)
+from . import schedule, schedule_import
 from .permissions import (
     ADMIN_ROLE_NAME,
     can_access_portal,
@@ -140,6 +145,15 @@ def portal_home(request):
             "hint": f"{unread_feedback} hội thoại chưa đọc",
             "url": reverse("portal_feedback_inbox"),
         })
+    if user_has_perm(request.user, "view", "schedule"):
+        stats.append({
+            "label": "Thời khóa biểu",
+            "value": ClassSchedule.objects.count(),
+            "hint": f"{ScheduleImport.objects.count()} đợt nhập Excel",
+            "url": reverse("portal_schedule_list"),
+        })
+    if user_has_perm(request.user, "import", "schedule"):
+        quick_adds.append({"label": "Nhập TKB Excel", "url": reverse("portal_schedule_import")})
     if user_has_perm(request.user, "add", "users"):
         quick_adds.append({"label": "Thêm người dùng", "url": reverse("portal_user_create")})
     campuses_geojson = serialize("geojson", Campus.objects.all())
@@ -471,6 +485,7 @@ def role_list(request):
 ROLE_GROUPS = [
     ("Cổng quản lý", ["can_access_portal"]),
     ("Góp ý / Báo lỗi", ["can_manage_feedback"]),
+    ("Thời khóa biểu", ["can_view_schedule", "can_import_schedule", "can_delete_schedule"]),
     ("Người dùng", ["can_view_users", "can_add_users", "can_change_users", "can_delete_users"]),
     ("Vai trò", ["can_view_roles", "can_add_roles", "can_change_roles", "can_delete_roles"]),
     ("Cơ sở", ["can_view_campus", "can_add_campus", "can_change_campus", "can_delete_campus"]),
@@ -717,6 +732,158 @@ def role_delete(request, pk):
             "title": "Xóa vai trò",
         },
     )
+
+
+# ─────────────────────────────────────────────────────────────────
+# THỜI KHÓA BIỂU (EXCEL IMPORT & QUẢN LÝ)
+# ─────────────────────────────────────────────────────────────────
+
+@perm_required("view", "schedule")
+def schedule_list(request):
+    campus_filter = request.GET.get("campus", "").strip()
+    qs = ScheduleImport.objects.select_related("campus", "imported_by").all()
+    if campus_filter:
+        qs = qs.filter(campus_id=campus_filter)
+    page_obj = paginate(request, qs)
+    return render(
+        request,
+        "manage/schedule/list.html",
+        {
+            "page_obj": page_obj,
+            "campuses": Campus.objects.order_by("name"),
+            "selected_campus": campus_filter,
+            "total_classes": ClassSchedule.objects.count(),
+            "can_import": user_has_perm(request.user, "import", "schedule"),
+            "can_delete": user_has_perm(request.user, "delete", "schedule"),
+        },
+    )
+
+
+@perm_required("import", "schedule")
+def schedule_import_view(request):
+    campuses = list(Campus.objects.order_by("name"))
+    if not campuses:
+        messages.error(request, "Hệ thống chưa có cơ sở nào. Hãy tạo cơ sở trước khi nhập TKB.")
+        return redirect("portal_schedule_list")
+
+    if request.method == "POST":
+        excel_file = request.FILES.get("excel_file")
+        if not excel_file:
+            messages.error(request, "Vui lòng chọn một file Excel (.xlsx).")
+            return redirect("portal_schedule_import")
+
+        if not excel_file.name.lower().endswith(".xlsx"):
+            messages.error(request, "Chỉ hỗ trợ tệp định dạng Excel (.xlsx).")
+            return redirect("portal_schedule_import")
+
+        if excel_file.size > schedule_import.MAX_FILE_BYTES:
+            messages.error(request, "Dung lượng tệp vượt quá giới hạn tối đa 5 MB.")
+            return redirect("portal_schedule_import")
+
+        campus_id = request.POST.get("campus_id", "").strip()
+        sheet_name = request.POST.get("sheet_name", "").strip() or None
+        replace_existing = request.POST.get("replace_existing") == "1"
+
+        try:
+            parsed = schedule_import.parse_schedule(excel_file, sheet_name=sheet_name)
+        except schedule_import.ImportFileError as exc:
+            messages.error(request, f"Lỗi đọc file: {exc}")
+            return redirect("portal_schedule_import")
+        except Exception as exc:
+            logger.exception("Failed to parse schedule Excel file")
+            messages.error(request, f"Không thể xử lý file Excel: {exc}")
+            return redirect("portal_schedule_import")
+
+        target_campus = None
+        if campus_id:
+            target_campus = Campus.objects.filter(pk=campus_id).first()
+        if not target_campus and parsed.get("location_text"):
+            target_campus = schedule_import.detect_campus(parsed["location_text"], campuses)
+        if not target_campus:
+            target_campus = campuses[0]
+
+        try:
+            batch = schedule_import.commit_import(
+                parsed,
+                campus=target_campus,
+                filename=excel_file.name,
+                user=request.user,
+                replace_existing=replace_existing,
+            )
+        except Exception as exc:
+            logger.exception("Failed to commit schedule import")
+            messages.error(request, f"Lỗi khi lưu dữ liệu vào cơ sở dữ liệu: {exc}")
+            return redirect("portal_schedule_import")
+
+        msg = f"Đã nhập thành công {batch.row_count} dòng lịch học cho cơ sở “{target_campus.name}” (từ sheet: {batch.sheet_name})."
+        if batch.skipped_count:
+            msg += f" Đã bỏ qua {batch.skipped_count} dòng (do chưa xếp lịch hoặc sai mẫu)."
+        messages.success(request, msg)
+        return redirect("portal_schedule_detail", pk=batch.pk)
+
+    return render(
+        request,
+        "manage/schedule/import.html",
+        {
+            "campuses": campuses,
+        },
+    )
+
+
+@perm_required("view", "schedule")
+def schedule_batch_detail(request, pk):
+    batch = get_object_or_404(ScheduleImport.objects.select_related("campus", "imported_by"), pk=pk)
+    q = request.GET.get("q", "").strip()
+    day_filter = request.GET.get("day", "").strip()
+    qs = batch.entries.all()
+    if q:
+        norm_q = schedule.norm_text(q)
+        for t in norm_q.split(" "):
+            if t:
+                qs = qs.filter(search_text__contains=t)
+    if day_filter:
+        try:
+            qs = qs.filter(day_of_week=int(day_filter))
+        except ValueError:
+            pass
+
+    page_obj = paginate(request, qs)
+    room_index = schedule.build_room_index([batch.campus_id] if batch.campus_id else [])
+    for entry in page_obj.object_list:
+        entry.loc_info = schedule.locate_entry(entry, room_index)
+
+    return render(
+        request,
+        "manage/schedule/detail.html",
+        {
+            "batch": batch,
+            "page_obj": page_obj,
+            "q": q,
+            "day_filter": day_filter,
+            "days": schedule.DAY_LABELS,
+            "can_delete": user_has_perm(request.user, "delete", "schedule"),
+        },
+    )
+
+
+@perm_required("delete", "schedule")
+def schedule_batch_delete(request, pk):
+    batch = get_object_or_404(ScheduleImport, pk=pk)
+    if request.method == "POST":
+        name = str(batch)
+        batch.delete()
+        messages.success(request, f"Đã xóa đợt nhập TKB “{name}”.")
+        return redirect("portal_schedule_list")
+    return render(
+        request,
+        "manage/confirm_delete.html",
+        {
+            "object_label": f"Đợt nhập TKB: {batch} ({batch.row_count} dòng lịch)",
+            "cancel_url": reverse("portal_schedule_list"),
+            "title": "Xóa đợt nhập Thời khóa biểu",
+        },
+    )
+
 
 
 @portal_required
